@@ -16,7 +16,7 @@ ROOT = os.path.dirname(BASE)
 DB_PATH = os.environ.get("HOTEL_DB", os.path.join(ROOT, "data", "hotel.db"))
 SCHEMA = os.path.join(BASE, "schema.sql")
 
-METHODS = ("Card", "Cash", "Transfer")
+METHODS = ("Card", "Cash", "Transfer", "Wallet")
 FREE_CANCEL_HOURS = 24      # FR-03: staff may change a booking up to 24 hours before check-in
 CHECK_IN_HOUR = 14          # check-in time is 14:00 on the check-in date
 
@@ -82,6 +82,7 @@ def init_db(path=None, reset=False, demo_data=True, today=None, records=None):
         with open(SCHEMA, encoding="utf-8") as f:
             conn.executescript(f.read())
         ensure_guest_auth_schema(conn)
+        ensure_wallet_schema(conn)
         import features
         features.ensure_columns(conn)
         import enhancements
@@ -199,11 +200,65 @@ def ensure_guest_auth_schema(conn):
         conn.execute("INSERT INTO app_secrets(name,value) VALUES (?,?)", ("pass_secret", secrets.token_hex(32)))
 
 
+def ensure_wallet_schema(conn):
+    """Create wallet tables for both new and existing installations."""
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS wallets (
+            guest_id INTEGER PRIMARY KEY REFERENCES guests(guest_id) ON DELETE CASCADE,
+            balance REAL NOT NULL DEFAULT 0 CHECK (balance >= 0),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS wallet_transactions (
+            transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guest_id INTEGER NOT NULL REFERENCES guests(guest_id) ON DELETE CASCADE,
+            amount REAL NOT NULL CHECK (amount > 0),
+            transaction_type TEXT NOT NULL CHECK (transaction_type IN ('Top-up','Booking payment','Refund')),
+            description TEXT NOT NULL DEFAULT '',
+            reservation_id INTEGER REFERENCES reservations(reservation_id),
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_wallet_transactions_guest ON wallet_transactions(guest_id, created_at DESC);
+    """)
+
+
+def wallet_balance(conn, guest_id):
+    conn.execute("INSERT OR IGNORE INTO wallets(guest_id,balance) VALUES (?,0)", (guest_id,))
+    row = conn.execute("SELECT balance FROM wallets WHERE guest_id=?", (guest_id,)).fetchone()
+    return round(float(row["balance"]), 2)
+
+
+def wallet_top_up(conn, guest_id, amount):
+    try:
+        amount = round(float(amount), 2)
+    except (TypeError, ValueError):
+        raise BookingError("Enter a valid top-up amount.", 400, "bad_amount")
+    if not math.isfinite(amount) or amount <= 0 or amount > 100000000:
+        raise BookingError("Top-up amount must be greater than 0 and no more than 100,000,000 KZT.", 400, "bad_amount")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("INSERT OR IGNORE INTO wallets(guest_id,balance) VALUES (?,0)", (guest_id,))
+        conn.execute("UPDATE wallets SET balance=balance+?, updated_at=datetime('now') WHERE guest_id=?", (amount, guest_id))
+        conn.execute("INSERT INTO wallet_transactions(guest_id,amount,transaction_type,description) VALUES (?,?,?,?)",
+                     (guest_id, amount, "Top-up", "Demo wallet top-up"))
+        balance = wallet_balance(conn, guest_id)
+        conn.execute("COMMIT")
+        return balance
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def wallet_history(conn, guest_id, limit=20):
+    rows = conn.execute("SELECT transaction_id,amount,transaction_type,description,reservation_id,created_at FROM wallet_transactions WHERE guest_id=? ORDER BY transaction_id DESC LIMIT ?", (guest_id, limit)).fetchall()
+    return [dict(row) for row in rows]
+
+
 def migrate(path):
     """Bring a database made by an older version up to date (adds the locked nightly rate and date indexes)."""
     conn = connect(path)
     try:
         ensure_guest_auth_schema(conn)
+        ensure_wallet_schema(conn)
         columns = [r[1] for r in conn.execute("PRAGMA table_info(reservations)")]
         if "nightly_rate" not in columns:
             conn.execute("ALTER TABLE reservations ADD COLUMN nightly_rate REAL NOT NULL DEFAULT 0")
@@ -567,7 +622,7 @@ def book_room(conn, room_id, check_in, check_out, method, full_name="", phone=""
     """
     ci, co, nights = parse_dates(check_in, check_out)
     if method not in METHODS:
-        raise BookingError("Choose a payment method: Card, Cash or Transfer.", 400, "bad_method")
+        raise BookingError("Choose a payment method: Card, Cash, Transfer or Wallet.", 400, "bad_method")
     try:
         room_id = int(room_id)
     except (TypeError, ValueError):
@@ -616,7 +671,12 @@ def book_room(conn, room_id, check_in, check_out, method, full_name="", phone=""
             label, unit = enhancements.ADDONS[key]
             addon_total += unit
             selected.append((key, unit, label))
-        total = base_total - discount + addon_total
+        total = round(base_total - discount + addon_total, 2)
+        if method == "Wallet":
+            current_balance = wallet_balance(conn, guest_id)
+            if current_balance < total:
+                raise BookingError("У вас недостаточно средств для списания. Пополните баланс кошелька.", 402,
+                                   "insufficient_funds", {"balance": current_balance, "required": total})
         res_id = conn.execute(
             """INSERT INTO reservations(guest_id, room_id, check_in, check_out, status, total_price, nightly_rate,
                guest_count, loyalty_tier, loyalty_discount, base_total)
@@ -628,9 +688,16 @@ def book_room(conn, room_id, check_in, check_out, method, full_name="", phone=""
             conn.execute("INSERT INTO revenue_lines(reservation_id,category,amount) VALUES(?,?,?)", (res_id,label,unit))
         if simulate_payment_failure:
             raise BookingError("Payment failed. The reservation was not saved.", 402, "payment_failed")
+        if method == "Wallet":
+            conn.execute("UPDATE wallets SET balance=balance-?, updated_at=datetime('now') WHERE guest_id=? AND balance>=?",
+                         (total, guest_id, total))
+            if conn.execute("SELECT changes()").fetchone()[0] != 1:
+                raise BookingError("У вас недостаточно средств для списания. Пополните баланс кошелька.", 402, "insufficient_funds")
+            conn.execute("INSERT INTO wallet_transactions(guest_id,amount,transaction_type,description,reservation_id) VALUES (?,?,?,?,?)",
+                         (guest_id, total, "Booking payment", "Payment for reservation #" + str(res_id), res_id))
         conn.execute(
             """INSERT INTO payments(reservation_id, amount, payment_method, payment_date, status)
-               VALUES (?,?,?, date('now'), 'Paid')""", (res_id, total, method))
+               VALUES (?,?,?, date('now'), 'Paid')""", (res_id, total, ("Transfer" if method == "Wallet" else method)))
         to_email = email or conn.execute("SELECT email FROM guests WHERE guest_id=?", (guest_id,)).fetchone()[0]
         email_id = conn.execute(
             "INSERT INTO emails(reservation_id, to_email, subject, body) VALUES (?,?,?,?)",
