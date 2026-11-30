@@ -568,14 +568,14 @@
       <div class="profile-booking-owner"><span class="profile-mini-avatar">${esc(profileInitials(state.user.name))}</span><span>Booking for <b>${esc(state.user.name)}</b><small>${esc(state.user.email)}</small></span><a href="#/account" data-close>Account</a></div>
       <div id="book-error"></div>
       <form id="book-form" class="form-grid" novalidate>
-        <label class="field"><span>Payment method</span><select name="method"><option>Card</option><option>Cash</option><option>Transfer</option></select></label>
+        <label class="field"><span>Payment method</span><select name="method"><option>Card</option><option>Cash</option><option>Transfer</option><option>Wallet</option></select></label>
         <fieldset class="field"><legend>Optional extras</legend>
           <label><input type="checkbox" name="addon" value="breakfast"> Breakfast — 6,000 KZT</label>
           <label><input type="checkbox" name="addon" value="airport_transfer"> Airport transfer — 12,000 KZT</label>
           <label><input type="checkbox" name="addon" value="late_checkout"> Late check-out — 5,000 KZT</label>
         </fieldset>
         <p class="meta">Guest details verified: <b>${esc(state.user.name)}</b> · ${s.guestCount || 1} guest(s). Your reservation will be saved to your account.</p>
-        <p class="meta">Payment is simulated in this prototype. No card number is asked for or stored.</p>
+        <p class="meta">Wallet payments are deducted from your account balance. Demo top-ups do not transfer real money.</p>
         <details class="demo"><summary>Demo tools</summary>
           <label><input type="checkbox" name="simulate"> Simulate a payment failure (nothing is saved)</label></details>
         <div class="actions"><button class="btn" type="submit">Confirm and pay ${money(room.total_price)}</button>
@@ -979,6 +979,7 @@
             </form>
           </section>
           <aside class="profile-side-column">
+            ${guest ? `<section class="profile-card" id="wallet-card"><div class="profile-side-heading"><span class="profile-card-symbol">₸</span><div><span class="profile-eyebrow">NEON OASIS WALLET</span><h3>My wallet</h3></div></div><p class="meta">Available balance</p><h2 id="wallet-balance">Loading...</h2><form id="wallet-topup-form" class="stack"><label class="field"><span>Top-up amount (KZT)</span><input name="amount" type="number" min="1" max="100000000" step="0.01" required placeholder="Enter any amount"></label><button class="btn" type="submit">Top up balance</button><div id="wallet-message" aria-live="polite"></div></form><div id="wallet-history" class="meta"></div></section>` : ''}
             <section class="profile-card profile-security-card"><div class="profile-side-heading"><span class="profile-card-symbol">⌑</span><div><span class="profile-eyebrow">PROTECTION</span><h3>Account security</h3></div></div><p>Keep your account protected with a strong, unique password. Your role and email are not editable from this page.</p><button class="btn secondary" type="button" id="account-change-password">Change password</button></section>
             <section class="profile-card"><div class="profile-side-heading"><span class="profile-card-symbol">↗</span><div><span class="profile-eyebrow">QUICK ACCESS</span><h3>Shortcuts</h3></div></div><div class="profile-shortcuts">${quickLinks}</div></section>
             <section class="profile-member-note"><span>✦</span><div><b>${guest ? `${esc(u.loyalty_tier || 'None')} member` : `${esc(roleName)} workspace`}</b><p>${guest ? `${Number(u.loyalty_discount || 0)}% loyalty discount on eligible stays.` : 'Your permissions are based on your assigned hotel role.'}</p></div></section>
@@ -999,6 +1000,24 @@
         } catch (err) { $('#account-error').innerHTML = alertHtml(err.message); }
       });
       $('#account-change-password').addEventListener('click', () => guest ? openGuestPasswordDialog() : openPasswordDialog());
+      if (guest) {
+        const refreshWallet = async () => {
+          const w = await api('/api/wallet');
+          $('#wallet-balance').textContent = money(w.balance);
+          const history = $('#wallet-history');
+          history.innerHTML = '<h4>Recent operations</h4>' + (w.transactions.length ? w.transactions.slice(0,8).map(x => `<p>${esc(x.transaction_type)} · ${money(x.amount)} · ${esc(x.created_at)}</p>`).join('') : '<p>No wallet operations yet.</p>');
+        };
+        refreshWallet().catch(err => { $('#wallet-balance').textContent = 'Unavailable'; $('#wallet-message').innerHTML = alertHtml(err.message); });
+        $('#wallet-topup-form').addEventListener('submit', async e => {
+          e.preventDefault(); const form = e.currentTarget; const amount = Number(form.elements.amount.value);
+          $('#wallet-message').innerHTML = '';
+          try { const result = await api('/api/wallet/top-up', { method: 'POST', body: { amount } });
+            $('#wallet-balance').textContent = money(result.balance); form.reset();
+            $('#wallet-message').innerHTML = '<p class="notice">Balance topped up successfully.</p>';
+            await refreshWallet();
+          } catch (err) { $('#wallet-message').innerHTML = alertHtml(err.message); }
+        });
+      }
     } catch (err) {
       panel.innerHTML = alertHtml(err.message);
     }
