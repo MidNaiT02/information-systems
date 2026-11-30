@@ -148,8 +148,8 @@ def uses_default_password(conn, staff_id):
         return False
     if row["password_hash"] not in _default_cache:
         _default_cache[row["password_hash"]] = any(
-            security.verify_password(p, row["salt"], row["password_hash"])
-            for _n, _r, e, p in db.STAFF_SEED if e.lower() == row["email"].lower())
+            security.verify_password(seed[3], row["salt"], row["password_hash"])
+            for seed in db.STAFF_SEED if seed[2].lower() == row["email"].lower())
     return _default_cache[row["password_hash"]]
 
 
@@ -352,6 +352,20 @@ def api_me(c):
     return 200, {"user": {"name": c.user["name"], "role": c.user["role"], "email": c.user["email"],
                           "default_password": uses_default_password(c.conn, c.user["staff_id"])},
                  "csrf": c.user["csrf"]}
+
+
+def api_wallet(c):
+    if not c.user or c.user.get("role") != "Guest":
+        raise db.BookingError("A guest account is required to use the wallet.", 403, "guest_required")
+    guest_id = c.user["guest_id"]
+    return 200, {"balance": db.wallet_balance(c.conn, guest_id), "transactions": db.wallet_history(c.conn, guest_id)}
+
+
+def api_wallet_top_up(c):
+    if not c.user or c.user.get("role") != "Guest":
+        raise db.BookingError("A guest account is required to use the wallet.", 403, "guest_required")
+    balance = db.wallet_top_up(c.conn, c.user["guest_id"], c.body.get("amount"))
+    return 200, {"balance": balance, "transactions": db.wallet_history(c.conn, c.user["guest_id"])}
 
 
 def api_account(c):
@@ -642,6 +656,8 @@ ROUTES = [  # method, regex, handler, access ("public", "staff", "manager")
     ("POST", r"/api/auth/logout", api_logout, "public"),
     ("GET", r"/api/auth/me", api_me, "public"),
     ("GET", r"/api/auth/account", api_account, "user"),
+    ("GET", r"/api/wallet", api_wallet, "guest"),
+    ("POST", r"/api/wallet/top-up", api_wallet_top_up, "guest"),
     ("POST", r"/api/auth/account", api_update_account, "user"),
     ("GET", r"/api/staff/reservations", api_staff_reservations, "staff"),
     ("POST", r"/api/staff/reservations/(\d+)/cancel", api_staff_cancel, "staff"),
