@@ -145,3 +145,21 @@ CREATE TABLE app_secrets (
   name TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+
+-- Guest wallet and immutable transaction history
+CREATE TABLE IF NOT EXISTS wallets (
+  guest_id INTEGER PRIMARY KEY REFERENCES guests(guest_id) ON DELETE CASCADE,
+  balance REAL NOT NULL DEFAULT 0 CHECK (balance >= 0),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS wallet_transactions (
+  transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guest_id INTEGER NOT NULL REFERENCES guests(guest_id) ON DELETE CASCADE,
+  amount REAL NOT NULL CHECK (amount > 0),
+  transaction_type TEXT NOT NULL CHECK (transaction_type IN ('Top-up','Booking payment','Refund')),
+  description TEXT NOT NULL DEFAULT '',
+  reservation_id INTEGER REFERENCES reservations(reservation_id),
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_wallet_transactions_guest ON wallet_transactions(guest_id, created_at DESC);
