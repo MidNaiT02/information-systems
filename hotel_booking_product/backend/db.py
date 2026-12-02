@@ -16,7 +16,7 @@ ROOT = os.path.dirname(BASE)
 DB_PATH = os.environ.get("HOTEL_DB", os.path.join(ROOT, "data", "hotel.db"))
 SCHEMA = os.path.join(BASE, "schema.sql")
 
-METHODS = ("Card", "Cash", "Transfer", "Wallet")
+METHODS = ("Card", "Cash", "Transfer")
 FREE_CANCEL_HOURS = 24      # FR-03: staff may change a booking up to 24 hours before check-in
 CHECK_IN_HOUR = 14          # check-in time is 14:00 on the check-in date
 
@@ -53,18 +53,6 @@ def connect(path=None):
     return conn
 
 
-def protect_database(conn, path):
-    """Lightweight database protection: an append-only activity log and a private database file."""
-    for event in ("UPDATE", "DELETE"):
-        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS audit_no_{event.lower()} BEFORE {event} ON audit_log
-                         BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END""")
-    for suffix in ("", "-wal", "-shm"):             # only the owner may read or write the database files
-        try:
-            os.chmod(path + suffix, 0o600)
-        except OSError:
-            pass                                    # missing file, or a system that ignores POSIX permissions
-
-
 def init_db(path=None, reset=False, demo_data=True, today=None, records=None):
     """Create the database on first run. Returns True if a new database was created."""
     path = path or DB_PATH
@@ -82,7 +70,6 @@ def init_db(path=None, reset=False, demo_data=True, today=None, records=None):
         with open(SCHEMA, encoding="utf-8") as f:
             conn.executescript(f.read())
         ensure_guest_auth_schema(conn)
-        ensure_wallet_schema(conn)
         import features
         features.ensure_columns(conn)
         import enhancements
@@ -95,7 +82,6 @@ def init_db(path=None, reset=False, demo_data=True, today=None, records=None):
             seed_demo_data(conn, today or date.today(), records)
             seed_loyalty_demo_accounts(conn)
         features.seed_housekeeping(conn, today or date.today())
-        protect_database(conn, path)
     finally:
         conn.close()
     return True
@@ -169,6 +155,57 @@ def ensure_guest_auth_schema(conn):
     staff_columns = [r[1] for r in conn.execute("PRAGMA table_info(staff)")]
     if "phone" not in staff_columns:
         conn.execute("ALTER TABLE staff ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
+    # User administration metadata. Admin is represented by a protected flag so
+    # the legacy FrontDesk/Manager role constraint remains migration-safe.
+    staff_columns = [r[1] for r in conn.execute("PRAGMA table_info(staff)")]
+    if "is_admin" not in staff_columns:
+        conn.execute("ALTER TABLE staff ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0 CHECK (is_admin IN (0,1))")
+    if "is_active" not in staff_columns:
+        conn.execute("ALTER TABLE staff ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1))")
+    if "created_at" not in staff_columns:
+        conn.execute("ALTER TABLE staff ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
+        conn.execute("UPDATE staff SET created_at=datetime('now') WHERE created_at=''")
+    if "last_login_at" not in staff_columns:
+        conn.execute("ALTER TABLE staff ADD COLUMN last_login_at TEXT NOT NULL DEFAULT ''")
+
+    guest_account_columns = [r[1] for r in conn.execute("PRAGMA table_info(guest_accounts)")]
+    if "is_active" not in guest_account_columns:
+        conn.execute("ALTER TABLE guest_accounts ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1))")
+    if "last_login_at" not in guest_account_columns:
+        conn.execute("ALTER TABLE guest_accounts ADD COLUMN last_login_at TEXT NOT NULL DEFAULT ''")
+
+    # Append-only application audit trail. Never store request bodies, passwords,
+    # cookies, payment data, or other secrets in this table.
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS audit_events (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            occurred_at TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            actor_type TEXT NOT NULL,
+            actor_id TEXT NOT NULL DEFAULT '',
+            actor_name TEXT NOT NULL DEFAULT '',
+            actor_email TEXT NOT NULL DEFAULT '',
+            actor_role TEXT NOT NULL DEFAULT 'Anonymous',
+            action TEXT NOT NULL,
+            method TEXT NOT NULL,
+            path TEXT NOT NULL,
+            resource_type TEXT NOT NULL DEFAULT '',
+            resource_id TEXT NOT NULL DEFAULT '',
+            http_status INTEGER NOT NULL,
+            outcome TEXT NOT NULL CHECK (outcome IN ('success','failure')),
+            ip_address TEXT NOT NULL DEFAULT '',
+            user_agent TEXT NOT NULL DEFAULT '',
+            details TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_events_time ON audit_events(occurred_at DESC, event_id DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_events_actor ON audit_events(actor_email, occurred_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_events_action ON audit_events(action, occurred_at DESC);
+        CREATE TRIGGER IF NOT EXISTS audit_events_no_update
+        BEFORE UPDATE ON audit_events BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS audit_events_no_delete
+        BEFORE DELETE ON audit_events BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END;
+    """)
+
     guest_session_columns = [r[1] for r in conn.execute("PRAGMA table_info(guest_sessions)")]
     if "csrf_token" not in guest_session_columns:
         conn.execute("ALTER TABLE guest_sessions ADD COLUMN csrf_token TEXT")
@@ -200,65 +237,11 @@ def ensure_guest_auth_schema(conn):
         conn.execute("INSERT INTO app_secrets(name,value) VALUES (?,?)", ("pass_secret", secrets.token_hex(32)))
 
 
-def ensure_wallet_schema(conn):
-    """Create wallet tables for both new and existing installations."""
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS wallets (
-            guest_id INTEGER PRIMARY KEY REFERENCES guests(guest_id) ON DELETE CASCADE,
-            balance REAL NOT NULL DEFAULT 0 CHECK (balance >= 0),
-            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-        CREATE TABLE IF NOT EXISTS wallet_transactions (
-            transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            guest_id INTEGER NOT NULL REFERENCES guests(guest_id) ON DELETE CASCADE,
-            amount REAL NOT NULL CHECK (amount > 0),
-            transaction_type TEXT NOT NULL CHECK (transaction_type IN ('Top-up','Booking payment','Refund')),
-            description TEXT NOT NULL DEFAULT '',
-            reservation_id INTEGER REFERENCES reservations(reservation_id),
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-        CREATE INDEX IF NOT EXISTS idx_wallet_transactions_guest ON wallet_transactions(guest_id, created_at DESC);
-    """)
-
-
-def wallet_balance(conn, guest_id):
-    conn.execute("INSERT OR IGNORE INTO wallets(guest_id,balance) VALUES (?,0)", (guest_id,))
-    row = conn.execute("SELECT balance FROM wallets WHERE guest_id=?", (guest_id,)).fetchone()
-    return round(float(row["balance"]), 2)
-
-
-def wallet_top_up(conn, guest_id, amount):
-    try:
-        amount = round(float(amount), 2)
-    except (TypeError, ValueError):
-        raise BookingError("Enter a valid top-up amount.", 400, "bad_amount")
-    if not math.isfinite(amount) or amount <= 0 or amount > 100000000:
-        raise BookingError("Top-up amount must be greater than 0 and no more than 100,000,000 KZT.", 400, "bad_amount")
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        conn.execute("INSERT OR IGNORE INTO wallets(guest_id,balance) VALUES (?,0)", (guest_id,))
-        conn.execute("UPDATE wallets SET balance=balance+?, updated_at=datetime('now') WHERE guest_id=?", (amount, guest_id))
-        conn.execute("INSERT INTO wallet_transactions(guest_id,amount,transaction_type,description) VALUES (?,?,?,?)",
-                     (guest_id, amount, "Top-up", "Demo wallet top-up"))
-        balance = wallet_balance(conn, guest_id)
-        conn.execute("COMMIT")
-        return balance
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
-
-
-def wallet_history(conn, guest_id, limit=20):
-    rows = conn.execute("SELECT transaction_id,amount,transaction_type,description,reservation_id,created_at FROM wallet_transactions WHERE guest_id=? ORDER BY transaction_id DESC LIMIT ?", (guest_id, limit)).fetchall()
-    return [dict(row) for row in rows]
-
-
 def migrate(path):
     """Bring a database made by an older version up to date (adds the locked nightly rate and date indexes)."""
     conn = connect(path)
     try:
         ensure_guest_auth_schema(conn)
-        ensure_wallet_schema(conn)
         columns = [r[1] for r in conn.execute("PRAGMA table_info(reservations)")]
         if "nightly_rate" not in columns:
             conn.execute("ALTER TABLE reservations ADD COLUMN nightly_rate REAL NOT NULL DEFAULT 0")
@@ -278,7 +261,6 @@ def migrate(path):
         # provisioned as a side effect of upgrading a production database.
         if os.environ.get("APP_ENV", "development").lower() != "production":
             seed_loyalty_demo_accounts(conn)
-        protect_database(conn, path)
     finally:
         conn.close()
 
@@ -622,7 +604,7 @@ def book_room(conn, room_id, check_in, check_out, method, full_name="", phone=""
     """
     ci, co, nights = parse_dates(check_in, check_out)
     if method not in METHODS:
-        raise BookingError("Choose a payment method: Card, Cash, Transfer or Wallet.", 400, "bad_method")
+        raise BookingError("Choose a payment method: Card, Cash or Transfer.", 400, "bad_method")
     try:
         room_id = int(room_id)
     except (TypeError, ValueError):
@@ -671,12 +653,7 @@ def book_room(conn, room_id, check_in, check_out, method, full_name="", phone=""
             label, unit = enhancements.ADDONS[key]
             addon_total += unit
             selected.append((key, unit, label))
-        total = round(base_total - discount + addon_total, 2)
-        if method == "Wallet":
-            current_balance = wallet_balance(conn, guest_id)
-            if current_balance < total:
-                raise BookingError("У вас недостаточно средств для списания. Пополните баланс кошелька.", 402,
-                                   "insufficient_funds", {"balance": current_balance, "required": total})
+        total = base_total - discount + addon_total
         res_id = conn.execute(
             """INSERT INTO reservations(guest_id, room_id, check_in, check_out, status, total_price, nightly_rate,
                guest_count, loyalty_tier, loyalty_discount, base_total)
@@ -688,16 +665,9 @@ def book_room(conn, room_id, check_in, check_out, method, full_name="", phone=""
             conn.execute("INSERT INTO revenue_lines(reservation_id,category,amount) VALUES(?,?,?)", (res_id,label,unit))
         if simulate_payment_failure:
             raise BookingError("Payment failed. The reservation was not saved.", 402, "payment_failed")
-        if method == "Wallet":
-            conn.execute("UPDATE wallets SET balance=balance-?, updated_at=datetime('now') WHERE guest_id=? AND balance>=?",
-                         (total, guest_id, total))
-            if conn.execute("SELECT changes()").fetchone()[0] != 1:
-                raise BookingError("У вас недостаточно средств для списания. Пополните баланс кошелька.", 402, "insufficient_funds")
-            conn.execute("INSERT INTO wallet_transactions(guest_id,amount,transaction_type,description,reservation_id) VALUES (?,?,?,?,?)",
-                         (guest_id, total, "Booking payment", "Payment for reservation #" + str(res_id), res_id))
         conn.execute(
             """INSERT INTO payments(reservation_id, amount, payment_method, payment_date, status)
-               VALUES (?,?,?, date('now'), 'Paid')""", (res_id, total, ("Transfer" if method == "Wallet" else method)))
+               VALUES (?,?,?, date('now'), 'Paid')""", (res_id, total, method))
         to_email = email or conn.execute("SELECT email FROM guests WHERE guest_id=?", (guest_id,)).fetchone()[0]
         email_id = conn.execute(
             "INSERT INTO emails(reservation_id, to_email, subject, body) VALUES (?,?,?,?)",
@@ -960,7 +930,7 @@ def modify_reservation(conn, reservation_id, new_check_in, new_check_out, actor_
             raise BookingError("Reservation not found.", 404, "not_found")
         if r["status"] != "Confirmed":
             raise BookingError("Only a Confirmed reservation can be changed.", 409, "not_confirmed")
-        if hours_until_checkin(r["check_in"], now) < FREE_CANCEL_HOURS and actor_role != "Manager":
+        if hours_until_checkin(r["check_in"], now) < FREE_CANCEL_HOURS and actor_role not in ("Manager", "Admin"):
             raise BookingError("Less than 24 hours before check-in: manager approval needed.", 403, "manager_approval")
         # the guest keeps the rate they booked at, even if the manager changed the price list since
         old_nights = (datetime.strptime(r["check_out"], "%Y-%m-%d") - datetime.strptime(r["check_in"], "%Y-%m-%d")).days

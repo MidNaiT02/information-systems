@@ -51,12 +51,14 @@ def get_session(conn, token):
     if not token:
         return None
     row = conn.execute(
-        """SELECT s.staff_id, s.csrf_token, s.expires_at, st.full_name, st.role, st.email
+        """SELECT s.staff_id, s.csrf_token, s.expires_at, st.full_name, st.role, st.email,
+                  st.is_admin, st.is_active
            FROM sessions s JOIN staff st ON st.staff_id = s.staff_id
            WHERE s.token_hash = ?""", (_token_hash(token),)).fetchone()
-    if row is None or row["expires_at"] < _now_utc().strftime(_FMT):
+    if row is None or row["expires_at"] < _now_utc().strftime(_FMT) or not row["is_active"]:
         return None
-    return {"staff_id": row["staff_id"], "name": row["full_name"], "role": row["role"],
+    role = "Admin" if row["is_admin"] else row["role"]
+    return {"staff_id": row["staff_id"], "name": row["full_name"], "role": role,
             "email": row["email"], "csrf": row["csrf_token"]}
 
 
@@ -72,7 +74,7 @@ _DUMMY_SALT, _DUMMY_HASH = hash_password("not-a-real-password")
 def check_login(conn, email, password):
     """Return the staff row for a correct email and password, otherwise None."""
     row = conn.execute("SELECT * FROM staff WHERE lower(email) = lower(?)", (email,)).fetchone()
-    if row is None:
+    if row is None or not row["is_active"]:
         verify_password(password, _DUMMY_SALT, _DUMMY_HASH)
         return None
     return row if verify_password(password, row["salt"], row["password_hash"]) else None
@@ -112,7 +114,7 @@ def get_guest_session(conn, token):
     row = conn.execute(
         """SELECT a.account_id, g.guest_id, g.full_name, g.email, g.phone, s.csrf_token, s.expires_at
            FROM guest_sessions s JOIN guest_accounts a ON a.account_id=s.account_id
-           JOIN guests g ON g.guest_id=a.guest_id WHERE s.token_hash=?""",
+           JOIN guests g ON g.guest_id=a.guest_id WHERE s.token_hash=? AND a.is_active=1""",
         (_token_hash(token),)).fetchone()
     if row is None or row["expires_at"] < _now_utc().strftime(_FMT):
         return None
@@ -127,7 +129,7 @@ def check_guest_login(conn, email, password):
     row = conn.execute(
         """SELECT a.account_id, a.salt, a.password_hash, g.guest_id, g.full_name, g.email, g.phone
            FROM guest_accounts a JOIN guests g ON g.guest_id=a.guest_id
-           WHERE lower(g.email)=lower(?)""", (email,)).fetchone()
+           WHERE lower(g.email)=lower(?) AND a.is_active=1""", (email,)).fetchone()
     if row is None:
         verify_password(password, _DUMMY_SALT, _DUMMY_HASH)
         return None

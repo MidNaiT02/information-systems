@@ -1,6 +1,8 @@
 """Hotel Booking System: JSON API + static frontend (WSGI, standard library only)."""
 import json
 import mimetypes
+import csv
+import io
 import os
 import re
 import secrets
@@ -8,7 +10,7 @@ import sqlite3
 import sys
 import time
 import traceback
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from socketserver import ThreadingMixIn
@@ -148,8 +150,8 @@ def uses_default_password(conn, staff_id):
         return False
     if row["password_hash"] not in _default_cache:
         _default_cache[row["password_hash"]] = any(
-            security.verify_password(seed[3], row["salt"], row["password_hash"])
-            for seed in db.STAFF_SEED if seed[2].lower() == row["email"].lower())
+            security.verify_password(p, row["salt"], row["password_hash"])
+            for _n, _r, e, p in db.STAFF_SEED if e.lower() == row["email"].lower())
     return _default_cache[row["password_hash"]]
 
 
@@ -179,7 +181,9 @@ def api_login(c):
     c.cookies.append(f"{COOKIE}={token}{flags}")
     c.cookies.append(f"{GUEST_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
     db.audit(c.conn, row["email"], "login", "")
-    return 200, {"user": {"name": row["full_name"], "role": row["role"], "email": row["email"],
+    role = "Admin" if row["is_admin"] else row["role"]
+    c.conn.execute("UPDATE staff SET last_login_at=? WHERE staff_id=?", (datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"), row["staff_id"]))
+    return 200, {"user": {"name": row["full_name"], "role": role, "email": row["email"],
                           "default_password": uses_default_password(c.conn, row["staff_id"])}, "csrf": csrf}
 
 
@@ -254,6 +258,7 @@ def api_guest_register(c):
         "INSERT INTO guest_accounts(guest_id,salt,password_hash) VALUES (?,?,?)",
         (guest_id, salt, password_digest)
     ).lastrowid
+    c.conn.execute("UPDATE guest_accounts SET last_login_at=? WHERE account_id=?", (datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"), account_id))
     token, csrf = security.new_guest_session(c.conn, account_id)
     flags = "; HttpOnly; SameSite=Lax; Path=/; Max-Age=%d" % (security.SESSION_HOURS * 3600)
     if os.environ.get("COOKIE_SECURE") == "1":
@@ -276,6 +281,7 @@ def api_guest_login(c):
         raise db.BookingError("Wrong email or password.", 401, "bad_login")
     _failed.pop("guest:" + email, None)
     token, csrf = security.new_guest_session(c.conn, row["account_id"])
+    c.conn.execute("UPDATE guest_accounts SET last_login_at=? WHERE account_id=?", (datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"), row["account_id"]))
     flags = "; HttpOnly; SameSite=Lax; Path=/; Max-Age=%d" % (security.SESSION_HOURS * 3600)
     if os.environ.get("COOKIE_SECURE") == "1": flags += "; Secure"
     c.cookies.append(f"{GUEST_COOKIE}={token}{flags}")
@@ -354,20 +360,6 @@ def api_me(c):
                  "csrf": c.user["csrf"]}
 
 
-def api_wallet(c):
-    if not c.user or c.user.get("role") != "Guest":
-        raise db.BookingError("A guest account is required to use the wallet.", 403, "guest_required")
-    guest_id = c.user["guest_id"]
-    return 200, {"balance": db.wallet_balance(c.conn, guest_id), "transactions": db.wallet_history(c.conn, guest_id)}
-
-
-def api_wallet_top_up(c):
-    if not c.user or c.user.get("role") != "Guest":
-        raise db.BookingError("A guest account is required to use the wallet.", 403, "guest_required")
-    balance = db.wallet_top_up(c.conn, c.user["guest_id"], c.body.get("amount"))
-    return 200, {"balance": balance, "transactions": db.wallet_history(c.conn, c.user["guest_id"])}
-
-
 def api_account(c):
     """Return the signed-in user's own profile for any supported role."""
     if c.user.get("role") == "Guest":
@@ -391,8 +383,9 @@ def api_account(c):
     ).fetchone()
     if row is None:
         raise db.BookingError("Your staff account could not be found. Please sign in again.", 404, "account_not_found")
+    role = "Admin" if c.user.get("role") == "Admin" else row["role"]
     return 200, {"user": {"account_id": row["staff_id"], "name": row["full_name"],
-                           "email": row["email"], "phone": row["phone"], "role": row["role"],
+                           "email": row["email"], "phone": row["phone"], "role": role,
                            "default_password": uses_default_password(c.conn, row["staff_id"])}}
 
 
@@ -635,7 +628,190 @@ def api_staff_ratings(c):
     return 200,{"ratings":enhancements.room_ratings(c.conn)}
 
 
-ROUTES = [  # method, regex, handler, access ("public", "staff", "manager")
+# ------------------------------------------------------------------ administrator tools
+
+def api_admin_users(c):
+    """Search staff and registered guest accounts without exposing credentials."""
+    q = c.q("q").strip().lower()
+    role = c.q("role").strip()
+    status = c.q("status").strip().lower()
+    rows = c.conn.execute("""
+        SELECT 'staff' AS user_type, staff_id AS user_id, full_name AS name, email, phone,
+               CASE WHEN is_admin=1 THEN 'Admin' ELSE role END AS role,
+               is_active, created_at, last_login_at
+        FROM staff
+        UNION ALL
+        SELECT 'guest' AS user_type, g.guest_id AS user_id, g.full_name AS name, g.email, g.phone,
+               'Guest' AS role, a.is_active, a.created_at, a.last_login_at
+        FROM guest_accounts a JOIN guests g USING(guest_id)
+    """).fetchall()
+    result = [dict(r) for r in rows]
+    if q:
+        result = [r for r in result if q in (r["name"] or "").lower() or q in (r["email"] or "").lower() or q in (r["phone"] or "").lower()]
+    if role:
+        result = [r for r in result if r["role"] == role]
+    if status in ("active", "inactive"):
+        active = 1 if status == "active" else 0
+        result = [r for r in result if int(r["is_active"]) == active]
+    result.sort(key=lambda r: (r["created_at"] or "", r["user_type"], r["user_id"]), reverse=True)
+    total = len(result)
+    try:
+        page = max(1, min(10000, int(c.q("page", "1") or 1)))
+        limit = max(10, min(100, int(c.q("limit", "50") or 50)))
+    except ValueError:
+        raise db.BookingError("Page and limit must be numbers.", 400, "bad_pagination")
+    start = (page - 1) * limit
+    return 200, {"users": result[start:start + limit], "total": total, "page": page, "limit": limit,
+                 "active_count": sum(int(r["is_active"]) for r in result),
+                 "staff_count": sum(r["user_type"] == "staff" for r in result),
+                 "guest_count": sum(r["user_type"] == "guest" for r in result)}
+
+
+def _active_admin_count(conn):
+    return int(conn.execute("SELECT COUNT(*) FROM staff WHERE is_admin=1 AND is_active=1").fetchone()[0])
+
+
+def api_admin_user_status(c):
+    kind, raw_id = c.params
+    try:
+        uid = int(raw_id)
+    except ValueError:
+        raise db.BookingError("Invalid account identifier.", 400, "bad_user_id")
+    active = c.body.get("is_active")
+    if not isinstance(active, bool):
+        raise db.BookingError("Account status must be true or false.", 400, "bad_status")
+    if kind == "staff":
+        target = c.conn.execute("SELECT staff_id,is_admin,is_active FROM staff WHERE staff_id=?", (uid,)).fetchone()
+        if not target:
+            raise db.BookingError("Staff account not found.", 404, "not_found")
+        if uid == c.user["staff_id"] and not active:
+            raise db.BookingError("You cannot deactivate your own administrator account.", 400, "self_deactivation")
+        if target["is_admin"] and target["is_active"] and not active and _active_admin_count(c.conn) <= 1:
+            raise db.BookingError("The last active administrator cannot be deactivated.", 400, "last_admin")
+        c.conn.execute("UPDATE staff SET is_active=? WHERE staff_id=?", (1 if active else 0, uid))
+        if not active:
+            c.conn.execute("DELETE FROM sessions WHERE staff_id=?", (uid,))
+    elif kind == "guest":
+        target = c.conn.execute("SELECT account_id,is_active FROM guest_accounts WHERE guest_id=?", (uid,)).fetchone()
+        if not target:
+            raise db.BookingError("Guest account not found.", 404, "not_found")
+        c.conn.execute("UPDATE guest_accounts SET is_active=? WHERE guest_id=?", (1 if active else 0, uid))
+        if not active:
+            c.conn.execute("DELETE FROM guest_sessions WHERE account_id=?", (target["account_id"],))
+    else:
+        raise db.BookingError("Unknown account type.", 400, "bad_user_type")
+    return 200, {"ok": True, "is_active": active}
+
+
+def api_admin_user_role(c):
+    try:
+        uid = int(c.params[0])
+    except ValueError:
+        raise db.BookingError("Invalid account identifier.", 400, "bad_user_id")
+    role = str(c.body.get("role", "")).strip()
+    if role not in ("FrontDesk", "Manager", "Admin"):
+        raise db.BookingError("Choose FrontDesk, Manager or Admin.", 400, "bad_role")
+    target = c.conn.execute("SELECT staff_id,is_admin,is_active FROM staff WHERE staff_id=?", (uid,)).fetchone()
+    if not target:
+        raise db.BookingError("Staff account not found.", 404, "not_found")
+    if uid == c.user["staff_id"]:
+        raise db.BookingError("You cannot change your own administrator role.", 400, "self_role_change")
+    if target["is_admin"] and target["is_active"] and role != "Admin" and _active_admin_count(c.conn) <= 1:
+        raise db.BookingError("The last active administrator cannot be demoted.", 400, "last_admin")
+    if role == "Admin":
+        c.conn.execute("UPDATE staff SET role='Manager', is_admin=1 WHERE staff_id=?", (uid,))
+    else:
+        c.conn.execute("UPDATE staff SET role=?, is_admin=0 WHERE staff_id=?", (role, uid))
+    return 200, {"ok": True, "role": role}
+
+
+def api_admin_user_password(c):
+    kind, raw_id = c.params
+    try:
+        uid = int(raw_id)
+    except ValueError:
+        raise db.BookingError("Invalid account identifier.", 400, "bad_user_id")
+    new_password = str(c.body.get("new_password", ""))
+    if kind == "staff":
+        target = c.conn.execute("SELECT staff_id,email FROM staff WHERE staff_id=?", (uid,)).fetchone()
+    elif kind == "guest":
+        target = c.conn.execute("SELECT a.account_id,g.email FROM guest_accounts a JOIN guests g USING(guest_id) WHERE g.guest_id=?", (uid,)).fetchone()
+    else:
+        raise db.BookingError("Unknown account type.", 400, "bad_user_type")
+    if not target:
+        raise db.BookingError("Account not found.", 404, "not_found")
+    if kind == "staff" and uid == c.user["staff_id"]:
+        raise db.BookingError("Use Account → Change password for your own password.", 400, "self_password_reset")
+    problem = security.password_problem(new_password, target["email"])
+    if problem:
+        raise db.BookingError(problem, 400, "weak_password")
+    salt, digest = security.hash_password(new_password)
+    if kind == "staff":
+        c.conn.execute("UPDATE staff SET salt=?,password_hash=? WHERE staff_id=?", (salt, digest, uid))
+        c.conn.execute("DELETE FROM sessions WHERE staff_id=?", (uid,))
+    else:
+        c.conn.execute("UPDATE guest_accounts SET salt=?,password_hash=? WHERE account_id=?", (salt, digest, target["account_id"]))
+        c.conn.execute("DELETE FROM guest_sessions WHERE account_id=?", (target["account_id"],))
+    return 200, {"ok": True}
+
+
+def _syslog_rows(c, export=False):
+    clauses, args = [], []
+    q = c.q("q").strip()
+    for field in ("actor_name", "actor_email", "action", "path", "ip_address", "details"):
+        if q:
+            clauses.append(f"{field} LIKE ?")
+            args.append(f"%{q}%")
+    if q:
+        clauses = ["(" + " OR ".join(clauses) + ")"]
+    if c.q("role"):
+        clauses.append("actor_role=?"); args.append(c.q("role"))
+    if c.q("outcome") in ("success", "failure"):
+        clauses.append("outcome=?"); args.append(c.q("outcome"))
+    if c.q("action"):
+        clauses.append("action=?"); args.append(c.q("action"))
+    if c.q("from"):
+        clauses.append("occurred_at>=?"); args.append(c.q("from") + "T00:00:00")
+    if c.q("to"):
+        clauses.append("occurred_at<?"); args.append(c.q("to") + "T23:59:59.999")
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    total = int(c.conn.execute("SELECT COUNT(*) FROM audit_events" + where, args).fetchone()[0])
+    try:
+        page = max(1, min(100000, int(c.q("page", "1") or 1)))
+        per_page = 5000 if export else max(10, min(100, int(c.q("limit", "50") or 50)))
+    except ValueError:
+        raise db.BookingError("Page and limit must be numbers.", 400, "bad_pagination")
+    offset = 0 if export else (page - 1) * per_page
+    rows = c.conn.execute("SELECT * FROM audit_events" + where + " ORDER BY event_id DESC LIMIT ? OFFSET ?",
+                          args + [per_page, offset]).fetchall()
+    return [dict(r) for r in rows], total, page, per_page
+
+
+def api_admin_syslog(c):
+    rows, total, page, per_page = _syslog_rows(c)
+    actions = [r[0] for r in c.conn.execute("SELECT DISTINCT action FROM audit_events ORDER BY action LIMIT 100")]
+    return 200, {"events": rows, "total": total, "page": page, "limit": per_page, "actions": actions}
+
+
+def api_admin_syslog_csv(c):
+    rows, total, _page, _per_page = _syslog_rows(c, export=True)
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["event_id", "occurred_at", "request_id", "actor_type", "actor_id", "actor_name", "actor_email", "actor_role", "action", "method", "path", "resource_type", "resource_id", "http_status", "outcome", "ip_address", "user_agent", "details"])
+    # Export the newest 5,000 matching records, not an unbounded database dump.
+    keys = ("event_id", "occurred_at", "request_id", "actor_type", "actor_id", "actor_name", "actor_email", "actor_role", "action", "method", "path", "resource_type", "resource_id", "http_status", "outcome", "ip_address", "user_agent", "details")
+    for row in rows:
+        values = []
+        for key in keys:
+            value = row.get(key, "")
+            if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
+                value = "'" + value
+            values.append(value)
+        writer.writerow(values)
+    return 200, output.getvalue().encode("utf-8-sig"), {"content_type": "text/csv; charset=utf-8", "headers": [("Content-Disposition", 'attachment; filename="system_syslog.csv"')]}
+
+
+ROUTES = [  # method, regex, handler, access ("public", "staff", "manager", "admin")
     ("GET", r"/api/health", api_health, "public"),
     ("GET", r"/api/guest/reservations", api_guest_reservations, "guest"),
     ("GET", r"/api/staff/loyalty", api_staff_loyalty, "staff"),
@@ -656,8 +832,6 @@ ROUTES = [  # method, regex, handler, access ("public", "staff", "manager")
     ("POST", r"/api/auth/logout", api_logout, "public"),
     ("GET", r"/api/auth/me", api_me, "public"),
     ("GET", r"/api/auth/account", api_account, "user"),
-    ("GET", r"/api/wallet", api_wallet, "guest"),
-    ("POST", r"/api/wallet/top-up", api_wallet_top_up, "guest"),
     ("POST", r"/api/auth/account", api_update_account, "user"),
     ("GET", r"/api/staff/reservations", api_staff_reservations, "staff"),
     ("POST", r"/api/staff/reservations/(\d+)/cancel", api_staff_cancel, "staff"),
@@ -680,6 +854,12 @@ ROUTES = [  # method, regex, handler, access ("public", "staff", "manager")
     ("GET", r"/api/manager/audit", api_manager_audit, "manager"),
     ("GET", r"/api/manager/room-types", api_manager_room_types, "manager"),
     ("POST", r"/api/manager/room-types/(\d+)/price", api_manager_set_price, "manager"),
+    ("GET", r"/api/admin/users", api_admin_users, "admin"),
+    ("POST", r"/api/admin/users/(staff|guest)/(\d+)/status", api_admin_user_status, "admin"),
+    ("POST", r"/api/admin/users/staff/(\d+)/role", api_admin_user_role, "admin"),
+    ("POST", r"/api/admin/users/(staff|guest)/(\d+)/password", api_admin_user_password, "admin"),
+    ("GET", r"/api/admin/syslog", api_admin_syslog, "admin"),
+    ("GET", r"/api/admin/syslog.csv", api_admin_syslog_csv, "admin"),
 ]
 ROUTES = [(m, re.compile("^" + p + "$"), h, a) for m, p, h, a in ROUTES]
 
@@ -724,6 +904,102 @@ def _static(start_response, path):
                     extra=[("Cache-Control", "no-cache")])
 
 
+def _audit_action(method, path):
+    """Convert API paths to readable, stable action names."""
+    fixed = {
+        ("POST", "/api/auth/login"): "auth.staff_login",
+        ("POST", "/api/auth/guest-login"): "auth.guest_login",
+        ("POST", "/api/auth/register"): "auth.guest_register",
+        ("POST", "/api/auth/logout"): "auth.logout",
+        ("POST", "/api/bookings"): "booking.created",
+        ("POST", "/api/bookings/cancel"): "booking.cancelled",
+        ("POST", "/api/auth/account"): "account.profile_updated",
+        ("POST", "/api/auth/password"): "account.staff_password_changed",
+        ("POST", "/api/auth/guest-password"): "account.guest_password_changed",
+        ("POST", "/api/auth/guest-password-reset/confirm"): "account.guest_password_reset",
+        ("GET", "/api/guest/reservations"): "booking.reservations_viewed",
+        ("GET", "/api/manager/export.csv"): "manager.reservations_exported",
+        ("GET", "/api/admin/syslog.csv"): "admin.syslog_exported",
+    }
+    if (method, path) in fixed:
+        return fixed[(method, path)]
+    normalized = re.sub(r"/\d+(?=/|$)", "/:id", path)
+    if normalized.endswith("/check-in") and method == "POST":
+        return "booking.checked_in"
+    if normalized.endswith("/check-out") and method == "POST":
+        return "booking.checked_out"
+    if normalized.endswith("/housekeeping") and method == "POST":
+        return "housekeeping.status_updated"
+    if normalized.endswith("/price") and method == "POST":
+        return "pricing.updated"
+    if normalized.endswith("/status") and method == "POST" and "/admin/users/" in path:
+        return "admin.user_status_changed"
+    if normalized.endswith("/role") and method == "POST":
+        return "admin.user_role_changed"
+    if normalized.endswith("/password") and method == "POST" and "/admin/users/" in path:
+        return "admin.user_password_reset"
+    action = normalized.removeprefix("/api/").replace("/", ".")
+    return f"{method.lower()}.{action}"[:120]
+
+
+def _record_request_event(conn, environ, method, path, user, body, http_status,
+                          error_code=None, payload=None, request_id=None):
+    """Record one API action. Sensitive request bodies are deliberately excluded."""
+    if path in ("/api/health", "/api/auth/me"):
+        return
+    role = "Anonymous"
+    actor_type = "anonymous"
+    actor_id = actor_name = actor_email = ""
+    auth_path = path in ("/api/auth/login", "/api/auth/guest-login", "/api/auth/register")
+    # Auth handlers can replace a session in the same browser; attribute successful
+    # login/register to the account returned by the handler, not the old cookie.
+    candidate = (payload.get("user") if auth_path and isinstance(payload, dict) else user)
+    if candidate is not None and not isinstance(candidate, dict):
+        candidate = None
+    if candidate:
+        role = str(candidate.get("role") or "Unknown")
+        actor_name = str(candidate.get("name") or candidate.get("full_name") or "")[:120]
+        actor_email = str(candidate.get("email") or "")[:160]
+        if role == "Guest":
+            actor_type = "guest"
+            actor_id = str(candidate.get("guest_id") or candidate.get("account_id") or "")
+            if not actor_id and actor_email:
+                row = conn.execute("SELECT guest_id FROM guests WHERE lower(email)=lower(?)", (actor_email.lower(),)).fetchone()
+                actor_id = str(row[0]) if row else ""
+        else:
+            actor_type = "staff"
+            actor_id = str(candidate.get("staff_id") or candidate.get("account_id") or "")
+            if not actor_id and actor_email:
+                row = conn.execute("SELECT staff_id FROM staff WHERE lower(email)=lower(?)", (actor_email.lower(),)).fetchone()
+                actor_id = str(row[0]) if row else ""
+    elif isinstance(body, dict) and body.get("email"):
+        # Failed login attempts are attributed to the identifier attempted, never
+        # to an authenticated account unless the request had a valid session.
+        actor_type = "login_attempt" if "login" in path else "anonymous"
+        actor_name = actor_email = str(body.get("email"))[:160]
+        role = "Unknown" if actor_type == "login_attempt" else "Anonymous"
+
+    segments = [part for part in path.split("/") if part]
+    resource_type = segments[1] if len(segments) > 1 else ""
+    resource_id_match = re.search(r"/(\d+)(?:/|$)", path)
+    resource_id = resource_id_match.group(1) if resource_id_match else ""
+    code = str(error_code or "")[:80]
+    details = json.dumps({"error_code": code} if code else {}, separators=(",", ":"))
+    rid = request_id or secrets.token_hex(12)
+    if not re.fullmatch(r"[A-Za-z0-9._-]{8,80}", rid):
+        rid = secrets.token_hex(12)
+    occurred = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    conn.execute("""INSERT INTO audit_events(
+        occurred_at,request_id,actor_type,actor_id,actor_name,actor_email,actor_role,
+        action,method,path,resource_type,resource_id,http_status,outcome,ip_address,user_agent,details
+    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (occurred, rid, actor_type, actor_id, actor_name, actor_email, role,
+         _audit_action(method, path), method, path, resource_type, resource_id,
+         int(http_status), "success" if int(http_status) < 400 else "failure",
+         str(environ.get("REMOTE_ADDR") or "")[:64],
+         str(environ.get("HTTP_USER_AGENT") or "")[:200], details))
+
+
 def app(environ, start_response):
     method = environ["REQUEST_METHOD"]
     path = environ.get("PATH_INFO", "/")
@@ -753,8 +1029,9 @@ def app(environ, start_response):
 
     handler, access = route
     conn = db.connect()
+    body, user = {}, None
+    request_id = str(environ.get("HTTP_X_REQUEST_ID") or secrets.token_hex(12))
     try:
-        body = {}
         if method == "POST":
             if "application/json" not in environ.get("CONTENT_TYPE", ""):
                 raise db.BookingError("Send the data as JSON.", 415, "bad_content_type")
@@ -786,11 +1063,13 @@ def app(environ, start_response):
             raise db.BookingError("Security check failed. Reload the page and try again.", 403, "bad_csrf")
         if access == "guest" and (user is None or user.get("role") != "Guest"):
             raise db.BookingError("Sign in with your guest account to continue.", 401, "login_required")
-        if access in ("staff", "manager"):
-            if user is None or user.get("role") not in ("FrontDesk", "Manager"):
+        if access in ("staff", "manager", "admin"):
+            if user is None or user.get("role") not in ("FrontDesk", "Manager", "Admin"):
                 raise db.BookingError("Log in with a staff account first.", 401, "login_required")
-            if access == "manager" and user["role"] != "Manager":
+            if access == "manager" and user["role"] not in ("Manager", "Admin"):
                 raise db.BookingError("Only the Manager role can open this.", 403, "forbidden")
+            if access == "admin" and user["role"] != "Admin":
+                raise db.BookingError("Administrator access is required.", 403, "forbidden")
             if method == "POST" and environ.get("HTTP_X_CSRF_TOKEN") != user["csrf"]:
                 raise db.BookingError("Security check failed. Reload the page and try again.", 403, "bad_csrf")
         if access == "guest" and method == "POST" and environ.get("HTTP_X_CSRF_TOKEN") != user.get("csrf"):
@@ -802,15 +1081,24 @@ def app(environ, start_response):
         result = handler(ctx)
         status, payload = result[0], result[1]
         options = result[2] if len(result) > 2 else {}
-        extra = [("Set-Cookie", ck) for ck in ctx.cookies] + options.get("headers", [])
+        _record_request_event(conn, environ, method, path, user, body, status, payload=payload, request_id=request_id)
+        extra = [("Set-Cookie", ck) for ck in ctx.cookies] + options.get("headers", []) + [("X-Request-ID", request_id)]
         if "content_type" in options:
             return _respond(start_response, status, payload, extra, content_type=options["content_type"])
         return _respond(start_response, status, payload, extra)
     except db.BookingError as e:
-        return _respond(start_response, e.status, dict({"error": str(e), "code": e.code}, **e.extra))
+        try:
+            _record_request_event(conn, environ, method, path, user, body, e.status, error_code=e.code, request_id=request_id)
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+        return _respond(start_response, e.status, dict({"error": str(e), "code": e.code}, **e.extra), [("X-Request-ID", request_id)])
     except Exception:
         traceback.print_exc(file=sys.stderr)
-        return _respond(start_response, 500, {"error": "Something went wrong on the server.", "code": "server_error"})
+        try:
+            _record_request_event(conn, environ, method, path, user, body, 500, error_code="server_error", request_id=request_id)
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+        return _respond(start_response, 500, {"error": "Something went wrong on the server.", "code": "server_error"}, [("X-Request-ID", request_id)])
     finally:
         conn.close()
 

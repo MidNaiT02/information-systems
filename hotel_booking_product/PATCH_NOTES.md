@@ -71,3 +71,14 @@ This archive contains the current hotel-booking implementation. Earlier versions
 - GTA VI uses pink/orange bass-driven waves and left-to-right beat fronts; Cyberpunk uses cyan/magenta treble spikes and data pulses; Official uses smooth gold waves; Daltonism uses solid blue geometric bands.
 - Reduced-motion mode freezes the waveform while a local song is playing; no wave is shown when playback is inactive.
 - The compact player visualizer is also cleared while idle. Spotify Embed does not drive local audio visualizers.
+
+## Admin Users and Syslog
+
+- Added an Admin capability without changing the legacy FrontDesk/Manager role constraint.
+- Added an Admin Users page for guest/staff search, role changes, activation status, and administrator-initiated password resets.
+- Added an append-only `audit_events` table with UTC timestamps, actor, API action, result, remote address, user agent, request ID, and resource details.
+- Added protected, searchable Syslog API and CSV export (newest 5,000 matching events).
+- Added database triggers preventing ordinary audit-event updates/deletes and protections for the last active administrator.
+- Added `py tools/create_admin.py` for secure first-admin creation or promotion of an existing staff account.
+- Added `ADMIN_SYSLOG.md` with setup, coverage, safety, and privacy notes.
+- Validation: `python -m unittest discover -s tests -v` — 159 tests passed.

@@ -16,22 +16,7 @@
   const app = $('#app'), nav = $('#nav'), dlg = $('#dlg'), toastEl = $('#toast');
   const forcedTheme = document.documentElement.dataset.fixedTheme || '';
   const initialTheme = forcedTheme || localStorage.getItem('hotel-theme') || document.documentElement.dataset.theme || 'official';
-  const state = { user: null, csrf: null, theme: initialTheme, afterDark: localStorage.getItem('gta-after-dark') === '1', search: null, filter: { status: '', q: '', from: '', to: '', order: 'desc', size: 50, page: 1 }, dash: { from: '', to: '' }, cal: { from: '', to: '' }, refreshAfterClose: false };
-
-  // Favorites are saved in this browser; comparison is for the current search.
-  let favoriteRooms = [];
-  let favoriteRoomDetails = {};
-  let compareRooms = [];
-  try {
-    favoriteRooms = JSON.parse(localStorage.getItem('hotel-favorite-rooms') || '[]').map(String);
-  } catch (_) {
-    favoriteRooms = [];
-  }
-  try {
-    favoriteRoomDetails = JSON.parse(localStorage.getItem('hotel-favorite-room-details') || '{}') || {};
-  } catch (_) {
-    favoriteRoomDetails = {};
-  }
+  const state = { user: null, csrf: null, theme: initialTheme, afterDark: localStorage.getItem('gta-after-dark') === '1', search: null, filter: { status: '', q: '', from: '', to: '', order: 'desc', size: 50, page: 1 }, dash: { from: '', to: '' }, cal: { from: '', to: '' }, adminUsers: { q: '', role: '', status: '', page: 1, limit: 100 }, syslog: { q: '', role: '', outcome: '', action: '', from: '', to: '', page: 1, limit: 50 }, refreshAfterClose: false };
   document.documentElement.dataset.theme = state.theme;
   document.documentElement.dataset.afterDark = state.afterDark ? 'true' : 'false';
  
@@ -330,51 +315,9 @@
     const mobileSearchToggle = $('#mobile-search-toggle');
     if (mobileSearchToggle) mobileSearchToggle.addEventListener('click', () => { const opened = $('#search-form').classList.toggle('is-open'); mobileSearchToggle.setAttribute('aria-expanded', String(opened)); mobileSearchToggle.textContent = opened ? 'Close' : 'Search panel'; });
     $('#results').addEventListener('click', e => {
-      if (!state.search) return;
-
-      const favoriteButton = e.target.closest('[data-favorite]');
-      if (favoriteButton) {
-        const id = String(favoriteButton.dataset.favorite);
-        if (favoriteRooms.includes(id)) {
-          favoriteRooms = favoriteRooms.filter(roomId => roomId !== id);
-          delete favoriteRoomDetails[id];
-          toast('Removed from favorites');
-        } else {
-          favoriteRooms.push(id);
-          const selectedRoom = state.search.rooms.find(room => String(room.room_id) === id);
-          if (selectedRoom) favoriteRoomDetails[id] = selectedRoom;
-          toast('Added to favorites');
-        }
-        localStorage.setItem('hotel-favorite-rooms', JSON.stringify(favoriteRooms));
-        localStorage.setItem('hotel-favorite-room-details', JSON.stringify(favoriteRoomDetails));
-        showResults();
-        return;
-      }
-
-      const compareButton = e.target.closest('[data-compare]');
-      if (compareButton) {
-        const id = String(compareButton.dataset.compare);
-        if (compareRooms.includes(id)) {
-          compareRooms = compareRooms.filter(roomId => roomId !== id);
-        } else if (compareRooms.length >= 3) {
-          toast('You can compare up to 3 rooms', 'error');
-          return;
-        } else {
-          compareRooms.push(id);
-        }
-        showResults();
-        return;
-      }
-
-      if (e.target.closest('#compare-all')) {
-        openRoomComparison();
-        return;
-      }
-
       const btn = e.target.closest('[data-book]');
-      if (!btn) return;
-      const roomId = String(btn.dataset.book);
-      const room = state.search.rooms.find(r => String(r.room_id) === roomId) || favoriteRoomDetails[roomId];
+      if (!btn || !state.search) return;
+      const room = state.search.rooms.find(r => String(r.room_id) === btn.dataset.book);
       if (room) openBooking(room);
     });
     if (s) showResults();
@@ -408,51 +351,7 @@
         <div class="amenities">Ocean view · Wi-Fi · Climate control</div>
         <div class="price"><div><strong>${money(r.total_price)}</strong><br>
           <small>${plural(nights, 'night')}, ${money(r.price_per_night)} per night</small></div>
-          <div class="room-extra-actions">
-            <button class="btn secondary" type="button" data-favorite="${esc(r.room_id)}" aria-pressed="${favoriteRooms.includes(String(r.room_id))}">
-              ${favoriteRooms.includes(String(r.room_id)) ? '♥ Saved' : '♡ Favorite'}
-            </button>
-            <button class="btn secondary" type="button" data-compare="${esc(r.room_id)}" aria-pressed="${compareRooms.includes(String(r.room_id))}">
-              ${compareRooms.includes(String(r.room_id)) ? '✓ Selected' : '⚖ Compare'}
-            </button>
-            <button class="btn" type="button" data-book="${esc(r.room_id)}">Book this room</button>
-          </div></div></div></li>`;
-  }
-
-  function openRoomComparison() {
-    const selected = (state.search?.rooms || []).filter(room => compareRooms.includes(String(room.room_id)));
-    if (selected.length < 2) {
-      toast('Select at least two rooms to compare', 'error');
-      return;
-    }
-
-    const cell = value => `<td>${esc(value == null || value === '' ? '—' : value)}</td>`;
-    const rows = [
-      ['Room type', room => room.type_name],
-      ['Room number', room => room.room_number],
-      ['Price per night', room => money(room.price_per_night)],
-      ['Total price', room => money(room.total_price)],
-      ['Capacity', room => `${room.capacity || '—'} guests`],
-      ['Floor', room => room.floor],
-      ['Rating', room => room.average_rating ? `★ ${room.average_rating}` : 'No rating']
-    ];
-
-    const tableRows = rows.map(([label, getter]) =>
-      `<tr><th scope="row">${esc(label)}</th>${selected.map(room => cell(getter(room))).join('')}</tr>`
-    ).join('');
-    const headings = selected.map(room => `<th>${esc(room.type_name)}<br>Room ${esc(room.room_number)}</th>`).join('');
-
-    openDialog('Room comparison', `
-      <div class="table-wrap comparison-table-wrap">
-        <table class="comparison-table">
-          <thead><tr><th>Feature</th>${headings}</tr></thead>
-          <tbody>${tableRows}</tbody>
-        </table>
-      </div>
-      <div class="actions">
-        <button class="btn secondary" type="button" data-close>Close</button>
-      </div>
-    `);
+          <button class="btn" type="button" data-book="${esc(r.room_id)}">Book this room</button></div></div></li>`;
   }
 
   function showResults() {
@@ -490,20 +389,6 @@
       ? `<ul class="plaques">${selectedGroups.map(g => plaqueHtml(g.room, s.nights, g.free)).join('')}</ul>`
       : `<div class="notice"><b>No ${esc(s.typeFilter)} rooms are free for these dates.</b> Choose another room type or change your dates.</div>`;
 
-    // Refresh saved room details when a favorite appears in the current search.
-    s.rooms.forEach(room => {
-      const id = String(room.room_id);
-      if (favoriteRooms.includes(id)) favoriteRoomDetails[id] = room;
-    });
-    localStorage.setItem('hotel-favorite-room-details', JSON.stringify(favoriteRoomDetails));
-
-    const favoriteItems = favoriteRooms
-      .map(id => favoriteRoomDetails[id])
-      .filter(Boolean);
-    const favoritesContent = favoriteItems.length
-      ? `<ul class="plaques">${favoriteItems.map(room => plaqueHtml(room, s.nights || 1, 1)).join('')}</ul>`
-      : '<p class="meta">You have no favorite rooms yet. Press ♡ Favorite on a room to save it here.</p>';
-
     box.innerHTML = `
       <h2>Rooms</h2>
       <div class="results-tools">
@@ -518,21 +403,7 @@
           </select>
         </label>
       </div>
-      ${filteredContent}
-      <section class="favorites-section panel stack" aria-label="Favorite rooms">
-        <div class="row between">
-          <h2>My Favorite Rooms</h2>
-          <span class="chip">${favoriteItems.length} saved</span>
-        </div>
-        ${favoritesContent}
-      </section>
-      <section class="room-comparison-controls" aria-label="Room comparison">
-        <p>Selected for comparison: <strong>${compareRooms.filter(id => s.rooms.some(room => String(room.room_id) === id)).length} / 3</strong></p>
-        <button class="btn" type="button" id="compare-all" ${compareRooms.filter(id => s.rooms.some(room => String(room.room_id) === id)).length < 2 ? 'disabled' : ''}>
-          Compare selected rooms
-        </button>
-      </section>
-      <div id="flex"></div>`;
+      ${filteredContent}<div id="flex"></div>`;
 
     $('#room-type-filter').addEventListener('change', e => {
       s.typeFilter = e.target.value;
@@ -568,14 +439,14 @@
       <div class="profile-booking-owner"><span class="profile-mini-avatar">${esc(profileInitials(state.user.name))}</span><span>Booking for <b>${esc(state.user.name)}</b><small>${esc(state.user.email)}</small></span><a href="#/account" data-close>Account</a></div>
       <div id="book-error"></div>
       <form id="book-form" class="form-grid" novalidate>
-        <label class="field"><span>Payment method</span><select name="method"><option>Card</option><option>Cash</option><option>Transfer</option><option>Wallet</option></select></label>
+        <label class="field"><span>Payment method</span><select name="method"><option>Card</option><option>Cash</option><option>Transfer</option></select></label>
         <fieldset class="field"><legend>Optional extras</legend>
           <label><input type="checkbox" name="addon" value="breakfast"> Breakfast — 6,000 KZT</label>
           <label><input type="checkbox" name="addon" value="airport_transfer"> Airport transfer — 12,000 KZT</label>
           <label><input type="checkbox" name="addon" value="late_checkout"> Late check-out — 5,000 KZT</label>
         </fieldset>
         <p class="meta">Guest details verified: <b>${esc(state.user.name)}</b> · ${s.guestCount || 1} guest(s). Your reservation will be saved to your account.</p>
-        <p class="meta">Wallet payments are deducted from your account balance. Demo top-ups do not transfer real money.</p>
+        <p class="meta">Payment is simulated in this prototype. No card number is asked for or stored.</p>
         <details class="demo"><summary>Demo tools</summary>
           <label><input type="checkbox" name="simulate"> Simulate a payment failure (nothing is saved)</label></details>
         <div class="actions"><button class="btn" type="submit">Confirm and pay ${money(room.total_price)}</button>
@@ -725,13 +596,15 @@
   // ---------------------------------------------------------------- staff area
   async function viewStaff(sub) {
     if (!state.user || state.user.role === 'Guest') return viewLogin();
-    const manager = state.user.role === 'Manager';
+    const manager = ['Manager', 'Admin'].includes(state.user.role);
+    const admin = state.user.role === 'Admin';
     if ((sub === 'dashboard' || sub === 'prices') && !manager) sub = 'reservations';
-    if (!['reservations', 'calendar', 'floor', 'housekeeping', 'checkin', 'outbox', 'dashboard', 'prices', 'loyalty', 'maintenance', 'reviews'].includes(sub)) sub = 'reservations';
+    if ((sub === 'users' || sub === 'syslog') && !admin) sub = 'reservations';
+    if (!['reservations', 'calendar', 'floor', 'housekeeping', 'checkin', 'outbox', 'dashboard', 'prices', 'loyalty', 'maintenance', 'reviews', 'users', 'syslog'].includes(sub)) sub = 'reservations';
     const tab = (key, label) => `<a href="#/staff/${key}"${sub === key ? ' aria-current="page"' : ''}>${label}</a>`;
     app.innerHTML = `<h1>Staff area</h1>
       ${state.user.default_password ? '<div class="notice" role="alert"><b>You are using the demo password.</b> Anyone who has read the README can log in as you. <button type="button" class="link" id="change-now">Change it now</button></div>' : ''}
-      <nav class="tabs" aria-label="Staff sections">${tab('reservations', 'Reservations')}${tab('calendar', 'Calendar')}${tab('floor', 'Floor map')}${tab('housekeeping', 'Housekeeping')}${tab('checkin', 'Check-in')}${tab('loyalty', 'Loyalty')}${tab('maintenance', 'Maintenance')}${tab('reviews', 'Reviews')}${tab('outbox', 'Email outbox')}${manager ? tab('dashboard', 'Dashboard') + tab('prices', 'Prices') : ''}</nav>
+      <nav class="tabs" aria-label="Staff sections">${tab('reservations', 'Reservations')}${tab('calendar', 'Calendar')}${tab('floor', 'Floor map')}${tab('housekeeping', 'Housekeeping')}${tab('checkin', 'Check-in')}${tab('loyalty', 'Loyalty')}${tab('maintenance', 'Maintenance')}${tab('reviews', 'Reviews')}${tab('outbox', 'Email outbox')}${manager ? tab('dashboard', 'Dashboard') + tab('prices', 'Prices') : ''}${admin ? tab('users', 'Admin Users') + tab('syslog', 'Syslog') : ''}</nav>
       <div id="panel"></div>`;
     const changeNow = $('#change-now');
     if (changeNow) changeNow.addEventListener('click', openPasswordDialog);
@@ -745,6 +618,8 @@
     else if (sub === 'maintenance') await panelMaintenance();
     else if (sub === 'reviews') await panelReviews();
     else if (sub === 'prices') await panelPrices();
+    else if (sub === 'users') await panelAdminUsers();
+    else if (sub === 'syslog') await panelSyslog();
     else await panelDashboard();
   }
 
@@ -765,6 +640,76 @@
   async function panelReviews() {
     const p=$('#panel');p.innerHTML='<div class="empty">Loading reviews...</div>';
     try{const d=await staffCall(()=>api('/api/staff/reviews'));if(!d)return;p.innerHTML=`<h2>Guest reviews</h2><p class="notice">Low ratings (1–2 stars): ${d.low_rating_count}</p>${d.reviews.map(r=>`<article class="panel"><b>${esc(r.full_name)} · Room ${esc(r.room_number)}</b><p>${'★'.repeat(r.rating)}${'☆'.repeat(5-r.rating)} ${r.rating<=2?'<span class="chip Cancelled">Needs attention</span>':''}</p><p>${esc(r.comment)}</p></article>`).join('')||'<p>No reviews yet.</p>'}`;}catch(e){p.innerHTML=alertHtml(e.message)}
+  }
+
+  // ---- administrator: user directory and account controls
+  async function panelAdminUsers() {
+    const p = $('#panel');
+    const f = state.adminUsers;
+    p.innerHTML = '<div class="empty">Loading user directory...</div>';
+    const qs = new URLSearchParams();
+    Object.entries(f).forEach(([k, v]) => { if (v !== '' && v != null) qs.set(k, v); });
+    try {
+      const d = await staffCall(() => api('/api/admin/users' + (qs.toString() ? '?' + qs : '')));
+      if (!d) return;
+      p.innerHTML = `<div class="admin-page-head"><div><h2>Admin Users</h2><p class="meta">Manage registered guests and staff accounts. Deactivated accounts cannot start new sessions.</p></div><span class="chip">ADMIN ONLY</span></div>
+        <div class="admin-metrics"><div class="panel"><b>${d.total}</b><span>Listed users</span></div><div class="panel"><b>${d.active_count}</b><span>Active accounts</span></div><div class="panel"><b>${d.staff_count}</b><span>Staff accounts</span></div><div class="panel"><b>${d.guest_count}</b><span>Guest accounts</span></div></div>
+        <form id="admin-user-filter" class="toolbar admin-filter"><label class="field"><span>Search</span><input name="q" value="${esc(f.q)}" placeholder="Name, email or phone"></label><label class="field"><span>Role</span><select name="role"><option value="">All roles</option>${['Guest','FrontDesk','Manager','Admin'].map(r => `<option value="${r}"${f.role === r ? ' selected' : ''}>${esc(roleLabel(r))}</option>`).join('')}</select></label><label class="field"><span>Status</span><select name="status"><option value="">All statuses</option><option value="active"${f.status === 'active' ? ' selected' : ''}>Active</option><option value="inactive"${f.status === 'inactive' ? ' selected' : ''}>Inactive</option></select></label><button class="btn" type="submit">Apply</button><button class="btn secondary" type="button" id="admin-user-clear">Clear</button></form>
+        <div class="table-wrap"><table class="admin-table"><thead><tr><th>User</th><th>Type</th><th>Role</th><th>Status</th><th>Created</th><th>Last login (UTC)</th><th>Actions</th></tr></thead><tbody>${d.users.map(u => {
+          const staff = u.user_type === 'staff';
+          const isSelf = staff && String(u.email || '').toLowerCase() === String(state.user.email || '').toLowerCase();
+          const role = staff ? `<select class="admin-role-select" data-admin-role="${u.user_id}" data-previous="${esc(u.role)}" aria-label="Change role for ${esc(u.name)}" ${isSelf ? 'disabled title="You cannot change your own role"' : ''}>${['FrontDesk','Manager','Admin'].map(r => `<option value="${r}"${u.role === r ? ' selected' : ''}>${esc(roleLabel(r))}</option>`).join('')}</select>` : '<span class="chip">Guest</span>';
+          return `<tr><td><b>${esc(u.name)}</b><small class="admin-subline">${esc(u.email)}${u.phone ? ' · ' + esc(u.phone) : ''}${isSelf ? ' · You' : ''}</small></td><td>${staff ? 'Staff' : 'Guest'}</td><td>${role}</td><td><span class="chip ${u.is_active ? 'Confirmed' : 'Cancelled'}">${u.is_active ? 'Active' : 'Inactive'}</span></td><td>${esc(u.created_at || '—')}</td><td>${esc(u.last_login_at || '—')}</td><td><div class="admin-row-actions"><button class="btn small secondary" type="button" data-admin-status="${u.user_type}:${u.user_id}" data-next="${u.is_active ? '0' : '1'}" ${isSelf ? 'disabled title="You cannot deactivate your own account"' : ''}>${u.is_active ? 'Deactivate' : 'Activate'}</button><button class="btn small secondary" type="button" data-admin-reset="${u.user_type}:${u.user_id}" ${isSelf ? 'disabled title="Use Account → Change password for your own password"' : ''}>Reset password</button></div></td></tr>`;
+        }).join('') || '<tr><td colspan="7">No users found.</td></tr>'}</tbody></table></div>
+        <div class="actions admin-pagination"><button class="btn secondary" type="button" id="admin-users-prev" ${d.page <= 1 ? 'disabled' : ''}>Previous</button><span>Page ${d.page} · ${d.total} accounts</span><button class="btn secondary" type="button" id="admin-users-next" ${d.page * d.limit >= d.total ? 'disabled' : ''}>Next</button></div><p class="meta">Passwords and session tokens are never displayed.</p>`;
+      $('#admin-user-filter').addEventListener('submit', e => { e.preventDefault(); const fd = new FormData(e.target); state.adminUsers = { ...state.adminUsers, q: fd.get('q').trim(), role: fd.get('role'), status: fd.get('status'), page: 1 }; panelAdminUsers(); });
+      $('#admin-user-clear').addEventListener('click', () => { state.adminUsers = { q: '', role: '', status: '', page: 1, limit: 100 }; panelAdminUsers(); });
+      $('#admin-users-prev').addEventListener('click', () => { state.adminUsers.page = Math.max(1, state.adminUsers.page - 1); panelAdminUsers(); });
+      $('#admin-users-next').addEventListener('click', () => { state.adminUsers.page += 1; panelAdminUsers(); });
+      p.querySelectorAll('[data-admin-role]').forEach(select => select.addEventListener('change', async () => {
+        if (!confirm('Change this staff member role?')) { select.value = select.dataset.previous || 'Manager'; return; }
+        try { await staffCall(() => api(`/api/admin/users/staff/${select.dataset.adminRole}/role`, { method: 'POST', body: { role: select.value } })); toast('Role updated.'); panelAdminUsers(); }
+        catch (err) { toast(err.message, 'error'); panelAdminUsers(); }
+      }));
+      p.querySelectorAll('[data-admin-status]').forEach(button => button.addEventListener('click', async () => {
+        const [kind, id] = button.dataset.adminStatus.split(':');
+        const next = button.dataset.next === '1';
+        if (!confirm(`${next ? 'Activate' : 'Deactivate'} this account?`)) return;
+        try { await staffCall(() => api(`/api/admin/users/${kind}/${id}/status`, { method: 'POST', body: { is_active: next } })); toast('User status updated.'); panelAdminUsers(); }
+        catch (err) { toast(err.message, 'error'); }
+      }));
+      p.querySelectorAll('[data-admin-reset]').forEach(button => button.addEventListener('click', async () => {
+        const [kind, id] = button.dataset.adminReset.split(':');
+        const password = prompt('Enter a temporary password (10+ characters, letters and numbers). Share it with the user through a separate secure channel:');
+        if (!password) return;
+        try { await staffCall(() => api(`/api/admin/users/${kind}/${id}/password`, { method: 'POST', body: { new_password: password } })); toast('Password reset completed.'); }
+        catch (err) { toast(err.message, 'error'); }
+      }));
+    } catch (err) { p.innerHTML = alertHtml(err.message); }
+  }
+
+  // ---- administrator: append-only system activity log
+  async function panelSyslog() {
+    const p = $('#panel');
+    const f = state.syslog;
+    p.innerHTML = '<div class="empty">Loading system activity...</div>';
+    const qs = new URLSearchParams();
+    Object.entries(f).forEach(([k, v]) => { if (v !== '' && v != null) qs.set(k, v); });
+    try {
+      const d = await staffCall(() => api('/api/admin/syslog?' + qs.toString()));
+      if (!d) return;
+      const exportUrl = '/api/admin/syslog.csv?' + qs.toString();
+      p.innerHTML = `<div class="admin-page-head"><div><h2>System activity log</h2><p class="meta">Append-only record of API actions, actor identity, outcome and UTC timestamp.</p></div><a class="btn secondary" href="${exportUrl}" download>Export log CSV</a></div>
+        <form id="syslog-filter" class="toolbar admin-filter"><label class="field"><span>Search</span><input name="q" value="${esc(f.q)}" placeholder="User, action, route or IP"></label><label class="field"><span>Role</span><select name="role"><option value="">All roles</option>${['Guest','FrontDesk','Manager','Admin','Anonymous','Unknown'].map(r => `<option value="${r}"${f.role === r ? ' selected' : ''}>${esc(roleLabel(r))}</option>`).join('')}</select></label><label class="field"><span>Result</span><select name="outcome"><option value="">All results</option><option value="success"${f.outcome === 'success' ? ' selected' : ''}>Success</option><option value="failure"${f.outcome === 'failure' ? ' selected' : ''}>Failure</option></select></label><label class="field"><span>Action</span><select name="action"><option value="">All actions</option>${d.actions.map(a => `<option value="${esc(a)}"${f.action === a ? ' selected' : ''}>${esc(a)}</option>`).join('')}</select></label><label class="field"><span>From</span><input name="from" type="date" value="${esc(f.from)}"></label><label class="field"><span>To</span><input name="to" type="date" value="${esc(f.to)}"></label><button class="btn" type="submit">Apply</button><button class="btn secondary" type="button" id="syslog-clear">Clear</button></form>
+        <div class="admin-log-summary"><b>${d.total}</b> events match your filters · showing page ${d.page}</div>
+        <div class="table-wrap"><table class="admin-table"><thead><tr><th>Timestamp (UTC)</th><th>User</th><th>Role</th><th>Action</th><th>Request</th><th>Result</th><th>IP address</th><th>Request ID</th></tr></thead><tbody>${d.events.map(ev => `<tr><td><time datetime="${esc(ev.occurred_at)}">${esc(ev.occurred_at)}</time></td><td><b>${esc(ev.actor_name || 'Anonymous')}</b><small class="admin-subline">${esc(ev.actor_email)}</small></td><td>${esc(roleLabel(ev.actor_role))}</td><td><code>${esc(ev.action)}</code>${ev.details && ev.details !== '{}' ? `<small class="admin-subline">${esc(ev.details)}</small>` : ''}</td><td><small>${esc(ev.method)} ${esc(ev.path)}</small></td><td><span class="chip ${ev.outcome === 'success' ? 'Confirmed' : 'Failed'}">${esc(ev.http_status)} · ${ev.outcome === 'success' ? 'Success' : 'Failure'}</span></td><td>${esc(ev.ip_address || '—')}</td><td><small>${esc(ev.request_id)}</small></td></tr>`).join('') || '<tr><td colspan="8">No activity recorded yet.</td></tr>'}</tbody></table></div>
+        <div class="actions admin-pagination"><button class="btn secondary" type="button" id="syslog-prev" ${d.page <= 1 ? 'disabled' : ''}>Previous</button><span>Page ${d.page} · ${d.total} events</span><button class="btn secondary" type="button" id="syslog-next" ${d.page * d.limit >= d.total ? 'disabled' : ''}>Next</button></div>
+        <p class="meta">Audit entries cannot be edited or deleted through the application. Passwords, tokens and payment details are excluded.</p>`;
+      $('#syslog-filter').addEventListener('submit', e => { e.preventDefault(); const fd = new FormData(e.target); state.syslog = { ...state.syslog, q: fd.get('q').trim(), role: fd.get('role'), outcome: fd.get('outcome'), action: fd.get('action'), from: fd.get('from'), to: fd.get('to'), page: 1 }; panelSyslog(); });
+      $('#syslog-clear').addEventListener('click', () => { state.syslog = { q: '', role: '', outcome: '', action: '', from: '', to: '', page: 1, limit: 50 }; panelSyslog(); });
+      $('#syslog-prev').addEventListener('click', () => { state.syslog.page = Math.max(1, state.syslog.page - 1); panelSyslog(); });
+      $('#syslog-next').addEventListener('click', () => { state.syslog.page += 1; panelSyslog(); });
+    } catch (err) { p.innerHTML = alertHtml(err.message); }
   }
 
   function animatePage() {
@@ -945,14 +890,14 @@
       const guest = u.role === 'Guest';
       const roleName = roleLabel(u.role);
       const initials = profileInitials(u.name);
-      const title = guest ? 'Guest profile' : (u.role === 'Manager' ? 'Management profile' : 'Front desk profile');
+      const title = guest ? 'Guest profile' : (u.role === 'Admin' ? 'Administrator profile' : (u.role === 'Manager' ? 'Management profile' : 'Front desk profile'));
       const joined = guest ? profileDate(u.created_at) : 'Hotel team account';
       const statCards = guest
         ? `<div class="profile-stat"><span class="profile-stat-icon">✦</span><span class="profile-stat-value">${Number(u.completed_stays || 0)}</span><span class="profile-stat-label">Completed stays</span></div><div class="profile-stat"><span class="profile-stat-icon">◇</span><span class="profile-stat-value">${esc(u.loyalty_tier || 'None')}</span><span class="profile-stat-label">Loyalty status</span></div><div class="profile-stat"><span class="profile-stat-icon">％</span><span class="profile-stat-value">${Number(u.loyalty_discount || 0)}%</span><span class="profile-stat-label">Member discount</span></div>`
         : `<div class="profile-stat"><span class="profile-stat-icon">#</span><span class="profile-stat-value">${esc(u.account_id)}</span><span class="profile-stat-label">Staff ID</span></div><div class="profile-stat"><span class="profile-stat-icon">▤</span><span class="profile-stat-value">${esc(roleName)}</span><span class="profile-stat-label">Access level</span></div><div class="profile-stat"><span class="profile-stat-icon">✓</span><span class="profile-stat-value">Active</span><span class="profile-stat-label">Account status</span></div>`;
       const quickLinks = guest
         ? `<a class="profile-shortcut" href="#/manage"><span>▤</span><span><b>My reservations</b><small>View stays and booking details</small></span><i>→</i></a><a class="profile-shortcut" href="#/"><span>⌂</span><span><b>Find a room</b><small>Plan your next stay</small></span><i>→</i></a>`
-        : `<a class="profile-shortcut" href="#/staff/reservations"><span>▤</span><span><b>Reservations</b><small>Open the front desk workspace</small></span><i>→</i></a>${u.role === 'Manager' ? '<a class="profile-shortcut" href="#/staff/dashboard"><span>▥</span><span><b>Manager dashboard</b><small>View hotel performance</small></span><i>→</i></a>' : '<a class="profile-shortcut" href="#/staff/housekeeping"><span>⌂</span><span><b>Housekeeping</b><small>Open room status board</small></span><i>→</i></a>'}`;
+        : `<a class="profile-shortcut" href="#/staff/reservations"><span>▤</span><span><b>Reservations</b><small>Open the front desk workspace</small></span><i>→</i></a>${u.role === 'Admin' ? '<a class="profile-shortcut" href="#/staff/users"><span>♙</span><span><b>Admin Users</b><small>Manage accounts and access</small></span><i>→</i></a><a class="profile-shortcut" href="#/staff/syslog"><span>▤</span><span><b>Syslog</b><small>Review system activity</small></span><i>→</i></a>' : (u.role === 'Manager' ? '<a class="profile-shortcut" href="#/staff/dashboard"><span>▥</span><span><b>Manager dashboard</b><small>View hotel performance</small></span><i>→</i></a>' : '<a class="profile-shortcut" href="#/staff/housekeeping"><span>⌂</span><span><b>Housekeeping</b><small>Open room status board</small></span><i>→</i></a>')}`;
       panel.outerHTML = `<section id="account-panel" class="profile-page">
         <header class="profile-cover">
           <div class="profile-cover-art" aria-hidden="true"><span></span><span></span><span></span></div>
@@ -979,7 +924,6 @@
             </form>
           </section>
           <aside class="profile-side-column">
-            ${guest ? `<section class="profile-card" id="wallet-card"><div class="profile-side-heading"><span class="profile-card-symbol">₸</span><div><span class="profile-eyebrow">NEON OASIS WALLET</span><h3>My wallet</h3></div></div><p class="meta">Available balance</p><h2 id="wallet-balance">Loading...</h2><form id="wallet-topup-form" class="stack"><label class="field"><span>Top-up amount (KZT)</span><input name="amount" type="number" min="1" max="100000000" step="0.01" required placeholder="Enter any amount"></label><button class="btn" type="submit">Top up balance</button><div id="wallet-message" aria-live="polite"></div></form><div id="wallet-history" class="meta"></div></section>` : ''}
             <section class="profile-card profile-security-card"><div class="profile-side-heading"><span class="profile-card-symbol">⌑</span><div><span class="profile-eyebrow">PROTECTION</span><h3>Account security</h3></div></div><p>Keep your account protected with a strong, unique password. Your role and email are not editable from this page.</p><button class="btn secondary" type="button" id="account-change-password">Change password</button></section>
             <section class="profile-card"><div class="profile-side-heading"><span class="profile-card-symbol">↗</span><div><span class="profile-eyebrow">QUICK ACCESS</span><h3>Shortcuts</h3></div></div><div class="profile-shortcuts">${quickLinks}</div></section>
             <section class="profile-member-note"><span>✦</span><div><b>${guest ? `${esc(u.loyalty_tier || 'None')} member` : `${esc(roleName)} workspace`}</b><p>${guest ? `${Number(u.loyalty_discount || 0)}% loyalty discount on eligible stays.` : 'Your permissions are based on your assigned hotel role.'}</p></div></section>
@@ -1000,24 +944,6 @@
         } catch (err) { $('#account-error').innerHTML = alertHtml(err.message); }
       });
       $('#account-change-password').addEventListener('click', () => guest ? openGuestPasswordDialog() : openPasswordDialog());
-      if (guest) {
-        const refreshWallet = async () => {
-          const w = await api('/api/wallet');
-          $('#wallet-balance').textContent = money(w.balance);
-          const history = $('#wallet-history');
-          history.innerHTML = '<h4>Recent operations</h4>' + (w.transactions.length ? w.transactions.slice(0,8).map(x => `<p>${esc(x.transaction_type)} · ${money(x.amount)} · ${esc(x.created_at)}</p>`).join('') : '<p>No wallet operations yet.</p>');
-        };
-        refreshWallet().catch(err => { $('#wallet-balance').textContent = 'Unavailable'; $('#wallet-message').innerHTML = alertHtml(err.message); });
-        $('#wallet-topup-form').addEventListener('submit', async e => {
-          e.preventDefault(); const form = e.currentTarget; const amount = Number(form.elements.amount.value);
-          $('#wallet-message').innerHTML = '';
-          try { const result = await api('/api/wallet/top-up', { method: 'POST', body: { amount } });
-            $('#wallet-balance').textContent = money(result.balance); form.reset();
-            $('#wallet-message').innerHTML = '<p class="notice">Balance topped up successfully.</p>';
-            await refreshWallet();
-          } catch (err) { $('#wallet-message').innerHTML = alertHtml(err.message); }
-        });
-      }
     } catch (err) {
       panel.innerHTML = alertHtml(err.message);
     }
@@ -1025,7 +951,7 @@
 
   function viewLogin() {
     app.innerHTML = `<section class="hero login"><h1>Staff log in</h1>
-      <p>Front desk and manager accounts only.</p>
+      <p>Front desk, manager and administrator accounts only.</p>
       <div id="login-error"></div>
       <form class="form-grid" id="login-form" novalidate>
         <label class="field"><span>Email</span><input name="email" type="email" autocomplete="username" required></label>
@@ -1070,7 +996,7 @@
         <label class="field"><span>Rows per page</span><select name="size">${opts([[25, '25'], [50, '50'], [100, '100']], f.size)}</select></label>
         <button class="btn" type="submit">Apply</button>
         <button class="btn secondary" type="button" id="filter-reset">Clear</button>
-        ${state.user.role === 'Manager' ? '<a class="btn secondary" id="csv-link" href="#" download>Download CSV</a>' : ''}
+        ${['Manager', 'Admin'].includes(state.user.role) ? '<a class="btn secondary" id="csv-link" href="#" download>Download CSV</a>' : ''}
       </form>
       <div id="res-table" aria-live="polite"><div class="empty">Loading reservations...</div></div>
       <nav class="pager" id="pager" aria-label="Pages"></nav>`;
@@ -1110,7 +1036,7 @@
       if (!d.reservations.length && d.total > 0 && f.page > 1) { f.page = d.pages; return loadReservations(); }
       currentRows = d.reservations;
       if (!currentRows.length) { box.innerHTML = '<div class="empty">No reservations match this filter.</div>'; pager.innerHTML = ''; return; }
-      const isManager = state.user.role === 'Manager';
+      const isManager = ['Manager', 'Admin'].includes(state.user.role);
       box.innerHTML = `<div class="table-wrap"><table><caption class="sr">Reservations</caption>
         <thead><tr><th class="num">No.</th><th>Guest</th><th>Room</th><th>Stay</th><th>Status</th><th class="num">Paid</th><th>Actions</th></tr></thead><tbody>
         ${currentRows.map(r => {

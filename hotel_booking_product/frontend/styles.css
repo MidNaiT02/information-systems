@@ -761,3 +761,27 @@ input[type="checkbox"] { width: auto; accent-color: var(--brass); }
   :root[data-theme="cyberpunk"] .nights { grid-column:1/-1; }
 }
 @media(max-width:520px) { :root[data-theme="cyberpunk"] .searchbar { grid-template-columns:1fr; } :root[data-theme="cyberpunk"] .searchbar .btn { grid-column:auto; } }
+
+/* Administrator console and append-only system log */
+.admin-page-head { display:flex; align-items:flex-start; justify-content:space-between; gap:1rem; flex-wrap:wrap; margin:.5rem 0 1rem; }
+.admin-page-head h2 { margin:.1rem 0 .35rem; }
+.admin-page-head .meta { max-width:62rem; margin:.2rem 0; }
+.admin-metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.8rem; margin:1rem 0 1.2rem; }
+.admin-metrics .panel { display:flex; flex-direction:column; gap:.25rem; padding:1rem; }
+.admin-metrics .panel b { font:700 1.7rem var(--font-display); color:var(--brass); }
+.admin-metrics .panel span { color:var(--slate); font-size:.9rem; }
+.admin-filter { align-items:flex-end; padding:1rem; border:1px solid var(--line); background:var(--surface); }
+.admin-filter .field { min-width:10rem; flex:1 1 12rem; }
+.admin-table { min-width:980px; }
+.admin-table td { vertical-align:middle; }
+.admin-subline { display:block; color:var(--slate); font-size:.78rem; overflow-wrap:anywhere; margin-top:.2rem; }
+.admin-row-actions { display:flex; gap:.35rem; flex-wrap:wrap; }
+.admin-role-select { min-height:2.25rem; max-width:9.5rem; }
+.admin-log-summary { margin:.5rem 0 .8rem; padding:.75rem 1rem; border-left:3px solid var(--brass); background:var(--surface-2); }
+.admin-pagination { display:flex; align-items:center; justify-content:center; gap:1rem; margin:1rem 0; }
+.admin-pagination span { color:var(--slate); }
+.admin-table code { white-space:normal; overflow-wrap:anywhere; }
+.admin-table time { white-space:nowrap; font-variant-numeric:tabular-nums; }
+.admin-row-actions .btn:disabled { opacity:.45; cursor:not-allowed; }
+@media(max-width:800px) { .admin-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); } .admin-page-head { align-items:stretch; } }
+@media(max-width:520px) { .admin-metrics { gap:.5rem; } .admin-metrics .panel { padding:.7rem; } .admin-pagination { justify-content:space-between; gap:.5rem; } }

@@ -261,3 +261,13 @@ A Kazakh-first GTA VI Style interface is available at `http://127.0.0.1:8000/gta
 The floating music drawer is shared across all four visual styles. It supports the provided local MP3 libraries with beat-responsive visualizers and an optional Spotify Embed tab. Local MP3 visualizers use the Web Audio API; Spotify playback remains inside Spotify's own embed and is not synchronized to visuals.
 
 See [MUSIC_SETUP.md](MUSIC_SETUP.md) for playlist assignments, archive setup, playback controls, browser autoplay behavior and the beat-detection implementation. Install the supplied archives with `py tools/install_music.py ...` before testing local playback.
+
+## Administrator accounts and Syslog
+
+The system supports a separate `Admin` capability in addition to FrontDesk and Manager. Administrators have manager permissions plus **Admin Users** and **Syslog** pages. Create or promote an administrator from this directory with:
+
+```powershell
+py tools/create_admin.py
+```
+
+The command prompts securely for the administrator name, email, and password. Existing staff accounts with that email are promoted and their existing sessions are revoked. A guest email cannot be promoted. See [ADMIN_SYSLOG.md](ADMIN_SYSLOG.md) for role protections, database migration details, audit coverage, privacy notes, and logging limitations.
