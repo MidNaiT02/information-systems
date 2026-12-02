@@ -1,16 +1,37 @@
-# Loyalty demo client accounts
+# Demo client accounts (local demonstration only)
 
-The project seeds four development-only guest accounts so the loyalty tiers, reservation history, and visual treatments can be demonstrated.
+> ⚠️ **Security notice**
+> This file documents the *structure* of the demo accounts only.
+> Real passwords are **not** stored in this repository.
+> Each developer sets their own local values in `.env` before seeding.
+> Never reuse these accounts or values outside a local demo environment.
 
-| Loyalty tier | Email | Password | Completed stays | Booking discount | Example reservation history |
-|---|---|---|---:|---:|---:|
-| None | `demo.none@hotel.test` | `NoneTier#2026` | 0 | 0% | No completed stays yet |
-| Silver | `demo.silver@hotel.test` | `SilverTier#2026` | 2 | 5% | 2 completed reservations |
-| Gold | `demo.gold@hotel.test` | `GoldTier#2026` | 5 | 8% | 5 completed reservations |
-| Platinum | `demo.platinum@hotel.test` | `PlatinumTier#2026` | 10 | 12% | 10 completed reservations |
+| Profile   | Email                     | Loyalty tier | Discount | Password source               |
+|-----------|---------------------------|--------------|----------|-------------------------------|
+| None      | demo.none@hotel.test      | —            | 0%       | `DEMO_NONE_PASSWORD` in `.env`     |
+| Silver    | demo.silver@hotel.test    | Silver       | 5%       | `DEMO_SILVER_PASSWORD` in `.env`   |
+| Gold      | demo.gold@hotel.test      | Gold         | 8%       | `DEMO_GOLD_PASSWORD` in `.env`     |
+| Platinum  | demo.platinum@hotel.test  | Platinum     | 12%      | `DEMO_PLATINUM_PASSWORD` in `.env` |
 
-The loyalty starting points are held in `demo_loyalty_profiles`. For the sample Silver, Gold and Platinum users, the database migration links existing completed demo reservations to the sample accounts so the **My reservations** page demonstrates a real saved history. It reassigns existing unclaimed demo rows instead of inserting reservations, so the total number of demo reservations and payments is unchanged. The None account starts with no completed stays. New completed stays can still move a demo account toward the next tier; the starting point does not freeze its progress.
+## Local setup
 
-After signing in, open **My reservations** to see all reservations for that account without typing a booking number or QR code. Click the loyalty badge in the header to see how many more completed stays are needed for the next level. When a guest books while signed in, the new reservation is attached to that guest account automatically.
+1. Copy `.env.example` to `.env`.
+2. Set `DEMO_*_PASSWORD` values to anything you like for local testing
+   (minimum length still applies).
+3. Run the seed step (see `seed/` and `README.md`).
+4. Sign in with the emails above and the passwords you chose.
 
-These passwords are for local demonstration only. Change or remove the sample accounts before deploying the project publicly. Existing demo accounts keep their password on subsequent starts; new demo accounts are created with the passwords shown above.
+## Staff / admin accounts
+
+- Front desk: `frontdesk@hotel.example` — password from `FRONTDESK_PASSWORD` in `.env`.
+- Manager:    `manager@hotel.example`    — password from `MANAGER_PASSWORD` in `.env`.
+- Admin:      create with `python tools/create_admin.py` (interactive prompt).
+
+## If you previously used the old public demo passwords
+
+They are considered **compromised** because they were committed to a public
+repository. For any deployment beyond the local demo:
+
+- Change every password listed above.
+- Change any staff/admin password that reused those strings.
+- Re-run `python tools/create_admin.py` if the admin password was reused.
