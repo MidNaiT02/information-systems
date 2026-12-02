@@ -6,3 +6,14 @@ venv/
 hotel_booking_product/hotel_music_*.zip
 hotel_booking_product/music_archives/
 *.mp3
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+hotel_booking_product/data/*.db
+hotel_booking_product/data/*.sqlite*
+hotel_booking_product/hotel_music_*.zip
+hotel_booking_product/music_archives/
+*.mp3
