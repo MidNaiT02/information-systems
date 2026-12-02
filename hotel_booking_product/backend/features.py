@@ -55,9 +55,9 @@ def pass_code(reservation_id, email, created_at, secret):
 
 def pass_for(conn, reservation_id):
     """Pass code and QR image (inline SVG) of a reservation, or None."""
-    row = conn.execute("""SELECT r.reservation_id, r.created_at, g.email FROM reservations r
+    row = conn.execute("""SELECT r.reservation_id, r.created_at, r.status, r.payment_status, g.email FROM reservations r
                           JOIN guests g ON g.guest_id = r.guest_id WHERE r.reservation_id = ?""", (reservation_id,)).fetchone()
-    if row is None:
+    if row is None or row["payment_status"] != "Paid":
         return None
     secret_row = conn.execute("SELECT value FROM app_secrets WHERE name='pass_secret'").fetchone()
     if secret_row is None:
@@ -78,8 +78,9 @@ def resolve_pass(conn, text):
             raise db.BookingError("This pass code is not valid. Check the code and try again.", 404, "bad_pass")
     else:
         raise db.BookingError("Enter the full check-in pass code or a reservation number.", 400, "bad_pass")
-    if conn.execute("SELECT 1 FROM reservations WHERE reservation_id = ?", (number,)).fetchone() is None:
-        raise db.BookingError("No reservation found for this code.", 404, "not_found")
+    valid = conn.execute("SELECT 1 FROM reservations WHERE reservation_id=? AND payment_status='Paid'", (number,)).fetchone()
+    if valid is None:
+        raise db.BookingError("No paid, active reservation found for this code.", 404, "not_found")
     return number
 
 
@@ -114,6 +115,13 @@ def check_in(conn, reservation_id, now):
         d = stay_state(conn, reservation_id, now)
         if not d["can_check_in"]:
             raise db.BookingError(d["check_in_blocked"] or "This guest cannot be checked in.", 409, "cannot_check_in")
+        payment = conn.execute("SELECT payment_status FROM reservations WHERE reservation_id=?", (reservation_id,)).fetchone()
+        if payment and payment["payment_status"] == "Pending":
+            raise db.BookingError("Payment must be confirmed before check-in.", 409, "payment_pending")
+        booked = conn.execute("SELECT check_in,check_out FROM reservations WHERE reservation_id=?", (reservation_id,)).fetchone()
+        maintenance = conn.execute("SELECT 1 FROM maintenance_tickets WHERE room_id=? AND status IN ('Open','In Progress') AND start_date < ? AND expected_end_date >= ? LIMIT 1", (d["room_id"], booked["check_out"], booked["check_in"])).fetchone()
+        if maintenance:
+            raise db.BookingError("This room is under maintenance and cannot be checked in.", 409, "room_maintenance")
         conn.execute("UPDATE reservations SET checked_in_at = ? WHERE reservation_id = ?", (now.strftime(_FMT), reservation_id))
         conn.execute("COMMIT")
     except Exception:
@@ -149,19 +157,24 @@ def sweep_departures(conn, now):
     """Stays that reached check-out time (12:00 on the check-out date) without a manual check-out make the room Dirty."""
     stamp = now.strftime(_FMT)
     rows = conn.execute(
-        """SELECT r.reservation_id, r.room_id, r.check_out || ' 12:00:00' AS left_at
+        """SELECT r.reservation_id, r.room_id, r.checked_in_at, r.check_out || ' 12:00:00' AS left_at
            FROM reservations r JOIN rooms ro ON ro.room_id = r.room_id
-           WHERE r.status IN ('Confirmed','Completed') AND r.checked_out_at IS NULL
-             AND r.check_out || ' 12:00:00' <= ? AND r.check_out || ' 12:00:00' > ro.hk_updated
+           WHERE r.status='Confirmed' AND r.checked_out_at IS NULL
+             AND r.check_out || ' 12:00:00' <= ?
+             AND (r.checked_in_at IS NULL OR r.check_out || ' 12:00:00' > ro.hk_updated)
            ORDER BY r.check_out""", (stamp,)).fetchall()
     if not rows:
         return 0
     conn.execute("BEGIN IMMEDIATE")
     try:
         for r in rows:
-            conn.execute("UPDATE reservations SET checked_out_at = ? WHERE reservation_id = ?", (r["left_at"], r["reservation_id"]))
-            conn.execute("UPDATE rooms SET housekeeping = 'Dirty', hk_updated = ? WHERE room_id = ? AND hk_updated < ?",
-                         (r["left_at"], r["room_id"], r["left_at"]))
+            if r["checked_in_at"]:
+                conn.execute("UPDATE reservations SET status='Completed', checked_out_at=? WHERE reservation_id=?", (r["left_at"], r["reservation_id"]))
+                conn.execute("UPDATE rooms SET housekeeping='Dirty', hk_updated=? WHERE room_id=? AND hk_updated < ?",
+                             (r["left_at"], r["room_id"], r["left_at"]))
+            else:
+                # A reservation without a recorded arrival is a no-show, never a completed stay.
+                conn.execute("UPDATE reservations SET status='Cancelled', no_show=1 WHERE reservation_id=?", (r["reservation_id"],))
         conn.execute("COMMIT")
     except sqlite3.Error:
         conn.execute("ROLLBACK")
@@ -170,7 +183,6 @@ def sweep_departures(conn, now):
 
 
 def housekeeping_board(conn, now):
-    sweep_departures(conn, now)
     today = now.date().isoformat()
     rooms = conn.execute(
         """SELECT ro.room_id, ro.room_number, ro.floor, ro.status AS room_status, ro.housekeeping, ro.hk_updated, rt.type_name
@@ -224,8 +236,6 @@ def floor_map(conn, day, now):
     """State of every room on one day: free, arriving, occupied, departing or maintenance."""
     d = db._parse_day(day, "Date").isoformat() if day else now.date().isoformat()
     today = now.date().isoformat()
-    if d == today:
-        sweep_departures(conn, now)
     rooms = conn.execute(
         """SELECT ro.room_id, ro.room_number, ro.floor, ro.status, ro.housekeeping, rt.type_name
            FROM rooms ro JOIN room_types rt ON rt.room_type_id = ro.room_type_id ORDER BY ro.floor DESC, ro.room_number""").fetchall()

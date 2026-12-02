@@ -192,8 +192,8 @@ class HousekeepingTests(FeatureBase):
 
     def test_stay_reaching_checkout_time_makes_the_room_dirty_once(self):
         rid = self.room("401")
-        self.conn.execute("""INSERT INTO reservations(guest_id, room_id, check_in, check_out, status, total_price, nightly_rate)
-                             VALUES (1, ?, ?, ?, 'Confirmed', 25000, 25000)""", (rid, iso(-2), iso(0)))
+        self.conn.execute("""INSERT INTO reservations(guest_id, room_id, check_in, check_out, status, total_price, nightly_rate, checked_in_at)
+                             VALUES (1, ?, ?, ?, 'Confirmed', 25000, 25000, ?)""", (rid, iso(-2), iso(0), iso(-2) + " 14:00:00"))
         before_noon, after_noon = datetime.combine(TODAY, time(11, 0)), datetime.combine(TODAY, time(13, 0))
         self.assertEqual(features.sweep_departures(self.conn, before_noon), 0)
         self.assertEqual(self.conn.execute("SELECT housekeeping FROM rooms WHERE room_id=?", (rid,)).fetchone()[0], "Inspected")
@@ -202,6 +202,19 @@ class HousekeepingTests(FeatureBase):
         features.set_housekeeping(self.conn, rid, "Clean", after_noon)
         self.assertEqual(features.sweep_departures(self.conn, after_noon + timedelta(hours=2)), 0)    # a cleaned room stays cleaned
         self.assertEqual(self.conn.execute("SELECT housekeeping FROM rooms WHERE room_id=?", (rid,)).fetchone()[0], "Clean")
+
+    def test_no_show_is_not_completed_and_does_not_dirty_room(self):
+        rid = self.room("402")
+        reservation_id = self.conn.execute("""INSERT INTO reservations(guest_id, room_id, check_in, check_out, status, total_price, nightly_rate)
+                             VALUES (1, ?, ?, ?, 'Confirmed', 25000, 25000)""", (rid, iso(-2), iso(0))).lastrowid
+        before = self.conn.execute("SELECT housekeeping FROM rooms WHERE room_id=?", (rid,)).fetchone()[0]
+        after_noon = datetime.combine(TODAY, time(13, 0))
+        self.assertGreaterEqual(features.sweep_departures(self.conn, after_noon), 1)
+        status = self.conn.execute("SELECT status,checked_out_at,no_show FROM reservations WHERE reservation_id=?", (reservation_id,)).fetchone()
+        self.assertEqual(status["status"], "Cancelled")
+        self.assertEqual(status["no_show"], 1)
+        self.assertIsNone(status["checked_out_at"])
+        self.assertEqual(self.conn.execute("SELECT housekeeping FROM rooms WHERE room_id=?", (rid,)).fetchone()[0], before)
 
     def test_old_database_is_upgraded(self):
         if sqlite3.sqlite_version_info < (3, 35, 0):

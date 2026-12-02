@@ -25,7 +25,12 @@ def init(conn):
     CREATE TABLE IF NOT EXISTS revenue_lines (
       line_id INTEGER PRIMARY KEY AUTOINCREMENT, reservation_id INTEGER NOT NULL REFERENCES reservations(reservation_id),
       category TEXT NOT NULL, amount REAL NOT NULL CHECK(amount >= 0), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS revenue_adjustments (
+      adjustment_id INTEGER PRIMARY KEY AUTOINCREMENT, reservation_id INTEGER NOT NULL REFERENCES reservations(reservation_id),
+      category TEXT NOT NULL, amount REAL NOT NULL CHECK(amount <= 0), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
     ''')
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_maintenance_room_dates ON maintenance_tickets(room_id,status,start_date,expected_end_date)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_res_addons_reservation ON reservation_addons(reservation_id)")
     cols={r[1] for r in conn.execute('PRAGMA table_info(reservations)')}
     for name, decl in [('loyalty_tier', "TEXT NOT NULL DEFAULT 'None'"),('loyalty_discount', 'REAL NOT NULL DEFAULT 0'),('base_total','REAL NOT NULL DEFAULT 0')]:
         if name not in cols: conn.execute(f'ALTER TABLE reservations ADD COLUMN {name} {decl}')
@@ -77,20 +82,39 @@ def refund_preview(conn, reservation_id, now=None):
     return policy
 
 def loyalty_counts(conn):
-    rows=conn.execute("SELECT guest_id FROM guests").fetchall()
+    # One grouped query avoids an N+1 COUNT query per guest. Demo presets are
+    # combined with actual completed stays using the same max() rule as loyalty().
+    rows=conn.execute("""
+      SELECT g.guest_id,
+             MAX(COALESCE(d.simulated_completed_stays,0), COUNT(CASE WHEN r.status='Completed' THEN 1 END)) AS stays
+      FROM guests g LEFT JOIN demo_loyalty_profiles d ON d.guest_id=g.guest_id
+      LEFT JOIN reservations r ON r.guest_id=g.guest_id
+      GROUP BY g.guest_id
+    """).fetchall()
     counts={'Silver':0,'Gold':0,'Platinum':0,'None':0}
     for row in rows:
-        counts[loyalty(conn,row['guest_id'])['tier']]+=1
+        n=int(row['stays'] or 0)
+        tier='Platinum' if n>=10 else 'Gold' if n>=5 else 'Silver' if n>=2 else 'None'
+        counts[tier]+=1
     return {'members':counts,'total_guests':len(rows)}
 
-def create_ticket(conn, room_id, reason, start, end):
+def create_ticket(conn, room_id, reason, start, end, room_number=None):
     if not reason.strip() or date.fromisoformat(end)<date.fromisoformat(start): raise ValueError('Provide a reason and a valid date range')
-    found=conn.execute('SELECT room_id FROM rooms WHERE room_number=?',(str(room_id),)).fetchone()
-    if not found: found=conn.execute('SELECT room_id FROM rooms WHERE room_id=?',(room_id,)).fetchone()
+    if room_number is not None:
+        found=conn.execute('SELECT room_id FROM rooms WHERE room_number=?',(str(room_number),)).fetchone()
+    else:
+        try: numeric_id=int(room_id)
+        except (TypeError,ValueError): raise ValueError('Provide a valid internal room ID')
+        found=conn.execute('SELECT room_id FROM rooms WHERE room_id=?',(numeric_id,)).fetchone()
     if not found: raise ValueError('Room not found')
     room_id=found['room_id']
+    ticket_overlap=conn.execute("SELECT ticket_id FROM maintenance_tickets WHERE room_id=? AND status IN ('Open','In Progress') AND start_date < date(?, '+1 day') AND date(expected_end_date, '+1 day') > ? LIMIT 1",(room_id,end,start)).fetchone()
+    if ticket_overlap:
+        raise ValueError(f"Maintenance overlaps existing ticket #{ticket_overlap['ticket_id']}")
+    overlap=conn.execute("SELECT reservation_id FROM reservations WHERE room_id=? AND status='Confirmed' AND check_in < date(?, '+1 day') AND check_out > ? LIMIT 1",(room_id,end,start)).fetchone()
+    if overlap:
+        raise ValueError(f"Maintenance overlaps confirmed reservation #{overlap['reservation_id']}; reschedule the stay or obtain manager approval first")
     cur=conn.execute("INSERT INTO maintenance_tickets(room_id,reason,start_date,expected_end_date) VALUES(?,?,?,?)",(room_id,reason.strip(),start,end))
-    conn.execute("UPDATE rooms SET status='Available' WHERE room_id=?",(room_id,))
     return cur.lastrowid
 
 def active_maintenance(conn, room_id, day):

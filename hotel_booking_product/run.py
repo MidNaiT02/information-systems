@@ -12,6 +12,8 @@ if __name__ == "__main__":
         records = int(sys.argv[sys.argv.index("--records") + 1])
     production = os.environ.get("APP_ENV", "development").lower() == "production"
     if production:
+        if os.environ.get("COOKIE_SECURE") != "1":
+            raise SystemExit("Production mode requires COOKIE_SECURE=1 (serve the app behind HTTPS).")
         missing = [name for name, value in (("FRONTDESK_PASSWORD", os.environ.get("FRONTDESK_PASSWORD")),
                                              ("MANAGER_PASSWORD", os.environ.get("MANAGER_PASSWORD"))) if not value]
         if missing:

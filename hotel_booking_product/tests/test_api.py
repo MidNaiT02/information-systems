@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import db        # noqa: E402
 import security  # noqa: E402
 import server    # noqa: E402
+import enhancements  # noqa: E402
 
 security.ITERATIONS = 2000   # faster password hashing for the tests only
 
@@ -116,6 +117,65 @@ class SearchAndBookingTests(Base):
     def test_health(self):
         self.assertEqual(call("GET", "/api/health")[0], 200)
 
+    def test_invalid_addon_payload_returns_client_error(self):
+        status, data, _ = self.book(email="badaddons@example.kz", add_ons=3)
+        self.assertEqual((status, data["code"]), (400, "bad_addon"))
+        status, data, _ = self.book(email="duplicateaddons@example.kz", add_ons=["breakfast", "breakfast"])
+        self.assertEqual((status, data["code"]), (400, "duplicate_addon"))
+
+    def test_maintenance_ticket_blocks_booking_and_does_not_reset_room_status(self):
+        room_id = self.room_id("101")
+        enhancements.create_ticket(self.conn, None, "HVAC repair", d(0), d(3), room_number="101")
+        status, data, _ = self.book(room="101", ci=d(1), co=d(2), email="maintenance@example.kz")
+        self.assertEqual((status, data["code"]), (409, "room_maintenance"))
+        self.assertEqual(self.conn.execute("SELECT status FROM rooms WHERE room_id=?", (room_id,)).fetchone()[0], "Available")
+
+    def test_cancel_is_rejected_after_guest_check_in(self):
+        status, booking, _ = self.book(email="checkedin@example.kz")
+        self.assertEqual(status, 201, booking)
+        self.conn.execute("UPDATE reservations SET checked_in_at=? WHERE reservation_id=?", (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), booking["reservation_id"]))
+        with self.assertRaises(db.BookingError) as error:
+            db.cancel_reservation(self.conn, booking["reservation_id"], "Guest")
+        self.assertEqual(error.exception.code, "already_checked_in")
+
+    def test_date_change_preserves_loyalty_discount_and_addons(self):
+        status, booking, _ = self.book(email="pricing@example.kz")
+        self.assertEqual(status, 201, booking)
+        rid = booking["reservation_id"]
+        self.conn.execute("UPDATE reservations SET loyalty_discount=5 WHERE reservation_id=?", (rid,))
+        self.conn.execute("INSERT INTO reservation_addons(reservation_id,addon_key,quantity,unit_price) VALUES(?,?,?,?)", (rid,"breakfast",2,6000))
+        self.conn.execute("UPDATE reservations SET total_price=59500 WHERE reservation_id=?", (rid,))
+        original = self.conn.execute("SELECT total_price FROM reservations WHERE reservation_id=?", (rid,)).fetchone()[0]
+        result = db.modify_reservation(self.conn, rid, d(10), d(12), "Manager", now=datetime.now())
+        self.assertEqual(result["total_price"], original)
+        self.assertEqual(result["difference"], 0)
+
+    def test_payment_hold_requires_staff_confirmation_and_expires(self):
+        with patch.dict(os.environ, {"ENABLE_PAYMENT_HOLDS": "1", "PAYMENT_HOLD_MINUTES": "15"}):
+            body = self.booking_body(email="pending@example.kz")
+            token, csrf = self.guest_session(body["email"])
+            status, booking, _ = call("POST", "/api/bookings", body, cookie=token, csrf=csrf, cookie_name="guest_session")
+            self.assertEqual(status, 201, booking)
+            self.assertEqual(booking["payment_status"], "Pending")
+            self.assertIsNone(booking["pass"])
+            self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM payments WHERE reservation_id=?", (booking["reservation_id"],)).fetchone()[0], 0)
+            staff_cookie, staff_csrf = self.login("frontdesk")
+            status, confirmed, _ = call("POST", f"/api/staff/reservations/{booking['reservation_id']}/payment-confirm", {}, cookie=staff_cookie, csrf=staff_csrf)
+            self.assertEqual(status, 200, confirmed)
+            self.assertEqual(confirmed["payment_status"], "Paid")
+            self.assertEqual(self.conn.execute("SELECT status FROM payment_intents WHERE reservation_id=?", (booking["reservation_id"],)).fetchone()[0], "Paid")
+
+    def test_expired_payment_hold_releases_reservation(self):
+        with patch.dict(os.environ, {"ENABLE_PAYMENT_HOLDS": "1"}):
+            body = self.booking_body(email="expired@example.kz")
+            token, csrf = self.guest_session(body["email"])
+            status, booking, _ = call("POST", "/api/bookings", body, cookie=token, csrf=csrf, cookie_name="guest_session")
+            self.assertEqual(status, 201, booking)
+            self.conn.execute("UPDATE payment_intents SET expires_at='2000-01-01 00:00:00' WHERE reservation_id=?", (booking["reservation_id"],))
+            db.expire_payment_holds(self.conn)
+            row = self.conn.execute("SELECT status,payment_status FROM reservations WHERE reservation_id=?", (booking["reservation_id"],)).fetchone()
+            self.assertEqual((row["status"], row["payment_status"]), ("Cancelled", "Expired"))
+
     def test_search_rejects_bad_dates(self):
         self.assertEqual(call("GET", "/api/rooms/search?check_in=25/10/2026&check_out=2026-10-27")[0], 400)
         self.assertEqual(call("GET", f"/api/rooms/search?check_in={d(3)}&check_out={d(1)}")[0], 400)
@@ -164,7 +224,7 @@ class SearchAndBookingTests(Base):
         self.book(ci=d(1), co=d(3), email="bob@example.kz")
         cookie, _ = self.login("manager")
         _, dash, _ = call("GET", "/api/manager/dashboard", cookie=cookie)
-        self.assertEqual(dash["double_bookings_blocked"], 1)
+        self.assertEqual(dash["double_bookings_blocked"], 0)  # guest-generated attempts are not a trusted KPI
 
     def test_back_to_back_stay_is_allowed(self):
         self.assertEqual(self.book(ci=d(0), co=d(2))[0], 201)
@@ -551,8 +611,8 @@ class GuestAccountTests(Base):
         self.assertEqual(data["code"], "weak_password")
         self.assertEqual(self.register_guest("new.guest@example.kz")[0], 201)
         status, data, _ = self.guest_call("POST", "/api/auth/register", dict(base, password="GuestPassword9"))
-        self.assertEqual(status, 409)
-        self.assertEqual(data["code"], "account_exists")
+        self.assertEqual(status, 400)
+        self.assertEqual(data["code"], "registration_unavailable")
 
     def test_registration_does_not_claim_preexisting_unowned_booking_without_verification(self):
         self.conn.execute("INSERT INTO guests(full_name,phone,email) VALUES (?,?,?)",
@@ -560,7 +620,7 @@ class GuestAccountTests(Base):
         status, data, _ = self.guest_call("POST", "/api/auth/register", {
             "full_name": "New Account", "phone": "+77001234567",
             "email": "already-booked@example.kz", "password": "StrongPassword123"})
-        self.assertEqual((status, data["code"]), (409, "existing_booking_needs_staff_link"))
+        self.assertEqual((status, data["code"]), (400, "registration_unavailable"))
         self.assertEqual(self.count("guest_accounts"), 4)  # only pre-existing demo accounts
 
     def test_guest_password_change_requires_csrf_and_revokes_other_sessions(self):
@@ -684,6 +744,7 @@ class DatabaseRuleTests(Base):
     def test_past_stays_become_completed(self):
         r = self.room_id("301")
         a = self.insert(1, r, d(0), d(2)).lastrowid
+        self.conn.execute("UPDATE reservations SET checked_in_at=? WHERE reservation_id=?", (d(0) + " 14:00:00", a))
         c = self.insert(2, r, d(2), d(4), status="Cancelled").lastrowid
         status = lambda i: self.conn.execute("SELECT status FROM reservations WHERE reservation_id=?", (i,)).fetchone()[0]
         db.complete_past_reservations(self.conn, today=d(2))     # the stay ends today: still Confirmed

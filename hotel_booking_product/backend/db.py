@@ -6,7 +6,7 @@ import re
 import secrets
 import smtplib
 import sqlite3
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 
 import security
@@ -53,6 +53,49 @@ def connect(path=None):
     return conn
 
 
+def ensure_payment_schema(conn):
+    """Add an additive payment lifecycle without rewriting legacy payment history."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(reservations)")}
+    if "payment_status" not in cols:
+        conn.execute("ALTER TABLE reservations ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'Paid'")
+    if "hold_expires_at" not in cols:
+        conn.execute("ALTER TABLE reservations ADD COLUMN hold_expires_at TEXT")
+    if "no_show" not in cols:
+        conn.execute("ALTER TABLE reservations ADD COLUMN no_show INTEGER NOT NULL DEFAULT 0 CHECK(no_show IN (0,1))")
+    conn.executescript("""
+      CREATE TABLE IF NOT EXISTS payment_intents (
+        intent_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        reservation_id INTEGER NOT NULL UNIQUE REFERENCES reservations(reservation_id) ON DELETE CASCADE,
+        amount REAL NOT NULL CHECK(amount > 0),
+        payment_method TEXT NOT NULL CHECK(payment_method IN ('Card','Cash','Transfer')),
+        status TEXT NOT NULL CHECK(status IN ('Pending','Paid','Expired','Failed')),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        expires_at TEXT NOT NULL,
+        confirmed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_payment_intents_status_expiry ON payment_intents(status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_res_guest_status ON reservations(guest_id, status, check_out);
+      CREATE INDEX IF NOT EXISTS idx_res_room_status_dates ON reservations(room_id, status, check_in, check_out);
+    """)
+
+def expire_payment_holds(conn, now=None):
+    """Expire unpaid booking holds atomically; safe to call at request boundaries or from a scheduler."""
+    now = now or datetime.now(timezone.utc)
+    stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        rows = conn.execute("SELECT reservation_id FROM payment_intents WHERE status='Pending' AND expires_at<=?", (stamp,)).fetchall()
+        for row in rows:
+            rid = row["reservation_id"]
+            conn.execute("UPDATE payment_intents SET status='Expired' WHERE reservation_id=? AND status='Pending'", (rid,))
+            conn.execute("UPDATE reservations SET status='Cancelled', payment_status='Expired' WHERE reservation_id=? AND payment_status='Pending'", (rid,))
+        conn.execute("COMMIT")
+        return len(rows)
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def init_db(path=None, reset=False, demo_data=True, today=None, records=None):
     """Create the database on first run. Returns True if a new database was created."""
     path = path or DB_PATH
@@ -70,6 +113,7 @@ def init_db(path=None, reset=False, demo_data=True, today=None, records=None):
         with open(SCHEMA, encoding="utf-8") as f:
             conn.executescript(f.read())
         ensure_guest_auth_schema(conn)
+        ensure_payment_schema(conn)
         import features
         features.ensure_columns(conn)
         import enhancements
@@ -84,7 +128,17 @@ def init_db(path=None, reset=False, demo_data=True, today=None, records=None):
         features.seed_housekeeping(conn, today or date.today())
     finally:
         conn.close()
+    _restrict_db_file(path)
     return True
+
+
+def _restrict_db_file(path):
+    # POSIX permissions; on Windows, rely on the user's protected data directory/NTFS ACL.
+    if os.name == "posix" and os.path.exists(path):
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
 
 def harden_production_accounts(conn):
@@ -139,6 +193,11 @@ def ensure_guest_auth_schema(conn):
         );
         CREATE INDEX IF NOT EXISTS idx_guest_sessions_expiry ON guest_sessions(expires_at);
         CREATE TABLE IF NOT EXISTS app_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS security_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS auth_rate_limits (
+            scope TEXT NOT NULL, email TEXT NOT NULL, ip_address TEXT NOT NULL,
+            attempts TEXT NOT NULL, PRIMARY KEY(scope,email,ip_address)
+        );
         CREATE TABLE IF NOT EXISTS pending_guest_registrations (
             email TEXT PRIMARY KEY, full_name TEXT NOT NULL, phone TEXT NOT NULL,
             salt TEXT NOT NULL, password_hash TEXT NOT NULL,
@@ -200,6 +259,12 @@ def ensure_guest_auth_schema(conn):
         CREATE INDEX IF NOT EXISTS idx_audit_events_time ON audit_events(occurred_at DESC, event_id DESC);
         CREATE INDEX IF NOT EXISTS idx_audit_events_actor ON audit_events(actor_email, occurred_at DESC);
         CREATE INDEX IF NOT EXISTS idx_audit_events_action ON audit_events(action, occurred_at DESC);
+        CREATE TRIGGER IF NOT EXISTS audit_log_no_update
+        BEFORE UPDATE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS audit_no_update
+        BEFORE UPDATE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS audit_no_delete
+        BEFORE DELETE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
         CREATE TRIGGER IF NOT EXISTS audit_events_no_update
         BEFORE UPDATE ON audit_events BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END;
         CREATE TRIGGER IF NOT EXISTS audit_events_no_delete
@@ -235,6 +300,13 @@ def ensure_guest_auth_schema(conn):
                 conn.execute("UPDATE emails SET body=? WHERE email_id=?", (body, mail["email_id"]))
     if not conn.execute("SELECT 1 FROM app_secrets WHERE name = ?", ("pass_secret",)).fetchone():
         conn.execute("INSERT INTO app_secrets(name,value) VALUES (?,?)", ("pass_secret", secrets.token_hex(32)))
+    # One-time security cutover: revoke leaked sessions and invalidate QR codes
+    # from databases that may have been distributed with the old archive.
+    if not conn.execute("SELECT 1 FROM security_migrations WHERE version='security_cutover_2026_12' ").fetchone():
+        conn.execute("DELETE FROM sessions")
+        conn.execute("DELETE FROM guest_sessions")
+        conn.execute("UPDATE app_secrets SET value=? WHERE name='pass_secret'", (secrets.token_hex(32),))
+        conn.execute("INSERT INTO security_migrations(version) VALUES ('security_cutover_2026_12')")
 
 
 def migrate(path):
@@ -242,6 +314,7 @@ def migrate(path):
     conn = connect(path)
     try:
         ensure_guest_auth_schema(conn)
+        ensure_payment_schema(conn)
         columns = [r[1] for r in conn.execute("PRAGMA table_info(reservations)")]
         if "nightly_rate" not in columns:
             conn.execute("ALTER TABLE reservations ADD COLUMN nightly_rate REAL NOT NULL DEFAULT 0")
@@ -263,6 +336,7 @@ def migrate(path):
             seed_loyalty_demo_accounts(conn)
     finally:
         conn.close()
+    _restrict_db_file(path)
 
 
 # Four ready-to-use sample guest profiles for demonstrating the loyalty system.
@@ -566,7 +640,7 @@ def get_calendar_data(conn, start_date, end_date):
     while day < end:
         d = day.isoformat()
         n = conn.execute(
-            """SELECT COUNT(*) FROM reservations
+            """SELECT COALESCE(SUM(guest_count),0) FROM reservations
                WHERE status IN ('Confirmed','Completed') AND check_in <= ? AND check_out > ?""", (d, d)).fetchone()[0]
         daily_guests.append({"date": d, "guests": n})
         day += timedelta(days=1)
@@ -633,6 +707,11 @@ def book_room(conn, room_id, check_in, check_out, method, full_name="", phone=""
             raise BookingError("The room does not exist.", 404, "not_found")
         if guest_count > int(room["capacity"]):
             raise BookingError(f"This room accommodates up to {room['capacity']} guests.", 400, "room_capacity_exceeded")
+        maintenance = conn.execute(
+            "SELECT 1 FROM maintenance_tickets WHERE room_id=? AND status IN ('Open','In Progress') AND start_date < ? AND expected_end_date >= ? LIMIT 1",
+            (room_id, co, ci)).fetchone()
+        if maintenance:
+            raise BookingError("This room is under maintenance for the selected dates.", 409, "room_maintenance")
         if guest_id is None:
             found = conn.execute("SELECT guest_id, full_name FROM guests WHERE lower(email) = lower(?)", (email,)).fetchone()
             if found:
@@ -644,7 +723,11 @@ def book_room(conn, room_id, check_in, check_out, method, full_name="", phone=""
         loyalty = enhancements.loyalty(conn, guest_id)
         base_total = nights * room["price_per_night"]
         discount = round(base_total * loyalty["discount_percent"] / 100.0, 2)
-        addons = add_ons or []
+        addons = [] if add_ons is None else add_ons
+        if not isinstance(addons, list) or len(addons) > 8 or any(not isinstance(key, str) for key in addons):
+            raise BookingError("Booking extras must be a list of valid extra names.", 400, "bad_addon")
+        if len(set(addons)) != len(addons):
+            raise BookingError("Each booking extra can only be selected once.", 400, "duplicate_addon")
         addon_total = 0.0
         selected = []
         for key in addons:
@@ -654,25 +737,32 @@ def book_room(conn, room_id, check_in, check_out, method, full_name="", phone=""
             addon_total += unit
             selected.append((key, unit, label))
         total = base_total - discount + addon_total
+        pending_mode = os.environ.get("ENABLE_PAYMENT_HOLDS", "0") == "1"
+        hold_expires = (datetime.now(timezone.utc) + timedelta(minutes=int(os.environ.get("PAYMENT_HOLD_MINUTES", "15")))).strftime("%Y-%m-%d %H:%M:%S") if pending_mode else None
         res_id = conn.execute(
             """INSERT INTO reservations(guest_id, room_id, check_in, check_out, status, total_price, nightly_rate,
-               guest_count, loyalty_tier, loyalty_discount, base_total)
-               VALUES (?,?,?,?, 'Confirmed', ?, ?, ?, ?, ?, ?)""",
+               guest_count, loyalty_tier, loyalty_discount, base_total, payment_status, hold_expires_at)
+               VALUES (?,?,?,?, 'Confirmed', ?, ?, ?, ?, ?, ?, ?, ?)""",
             (guest_id, room_id, ci, co, total, room["price_per_night"], guest_count,
-             loyalty["tier"], discount, base_total)).lastrowid
+             loyalty["tier"], discount, base_total, "Pending" if pending_mode else "Paid", hold_expires)).lastrowid
         for key, unit, label in selected:
             conn.execute("INSERT INTO reservation_addons(reservation_id,addon_key,unit_price) VALUES(?,?,?)", (res_id,key,unit))
             conn.execute("INSERT INTO revenue_lines(reservation_id,category,amount) VALUES(?,?,?)", (res_id,label,unit))
         if simulate_payment_failure:
             raise BookingError("Payment failed. The reservation was not saved.", 402, "payment_failed")
-        conn.execute(
-            """INSERT INTO payments(reservation_id, amount, payment_method, payment_date, status)
-               VALUES (?,?,?, date('now'), 'Paid')""", (res_id, total, method))
+        if pending_mode:
+            conn.execute("INSERT INTO payment_intents(reservation_id,amount,payment_method,status,expires_at) VALUES (?,?,?,'Pending',?)",
+                         (res_id, total, method, hold_expires))
+            email_id = None
+        else:
+            conn.execute(
+                """INSERT INTO payments(reservation_id, amount, payment_method, payment_date, status)
+                   VALUES (?,?,?, date('now'), 'Paid')""", (res_id, total, method))
+            email_id = conn.execute(
+                "INSERT INTO emails(reservation_id, to_email, subject, body) VALUES (?,?,?,?)",
+                (res_id, email or conn.execute("SELECT email FROM guests WHERE guest_id=?", (guest_id,)).fetchone()[0],
+                 f"Booking confirmation #{res_id}", _confirmation_text(res_id, full_name, room, ci, co, nights, total))).lastrowid
         to_email = email or conn.execute("SELECT email FROM guests WHERE guest_id=?", (guest_id,)).fetchone()[0]
-        email_id = conn.execute(
-            "INSERT INTO emails(reservation_id, to_email, subject, body) VALUES (?,?,?,?)",
-            (res_id, to_email, f"Booking confirmation #{res_id}",
-             _confirmation_text(res_id, full_name, room, ci, co, nights, total))).lastrowid
         conn.execute("COMMIT")
     except BookingError:
         conn.execute("ROLLBACK")
@@ -684,7 +774,8 @@ def book_room(conn, room_id, check_in, check_out, method, full_name="", phone=""
             "type_name": room["type_name"], "check_in": ci, "check_out": co, "nights": nights,
             "total_price": total, "base_total": base_total, "guest_count": guest_count, "loyalty_tier": loyalty["tier"],
             "loyalty_discount_percent": loyalty["discount_percent"], "loyalty_discount_amount": discount,
-            "addons_total": addon_total, "email_id": email_id, "to_email": to_email}
+            "addons_total": addon_total, "email_id": email_id, "to_email": to_email,
+            "payment_status": "Pending" if pending_mode else "Paid", "hold_expires_at": hold_expires}
 
 
 # ---------------------------------------------------------------- confirmation emails (FR-02)
@@ -783,7 +874,7 @@ def _decorate(row, now=None):
 
 def reservation_detail(conn, reservation_id, now=None):
     row = conn.execute(
-        f"""SELECT r.reservation_id, r.status, r.check_in, r.check_out, r.total_price, r.created_at, r.guest_count,
+        f"""SELECT r.reservation_id, r.status, r.payment_status, r.hold_expires_at, r.no_show, r.check_in, r.check_out, r.total_price, r.created_at, r.guest_count,
                    g.full_name, g.email, g.phone, ro.room_number, ro.room_id, rt.type_name,
                    r.loyalty_tier, r.loyalty_discount,
                    (SELECT payment_method FROM payments p WHERE p.reservation_id=r.reservation_id ORDER BY p.payment_id DESC LIMIT 1) AS payment_method,
@@ -828,7 +919,7 @@ def list_reservations(conn, status=None, q=None, now=None, page=1, page_size=50,
     total = conn.execute(f"SELECT COUNT(*) {_RES_JOINS} {clause}", args).fetchone()[0]
     direction = "ASC" if order == "asc" else "DESC"
     rows = conn.execute(
-        f"""SELECT r.reservation_id, r.status, r.check_in, r.check_out, r.total_price,
+        f"""SELECT r.reservation_id, r.status, r.payment_status, r.hold_expires_at, r.no_show, r.check_in, r.check_out, r.total_price,
                    g.full_name, g.email, ro.room_number, rt.type_name, {_NET_PAID} AS paid
             {_RES_JOINS} {clause}
             ORDER BY r.check_in {direction}, r.reservation_id {direction} LIMIT ? OFFSET ?""",
@@ -869,10 +960,11 @@ def reservations_csv(conn, status=None, q=None, date_from=None, date_to=None, or
 
 
 def complete_past_reservations(conn, today=None):
-    """Confirmed reservations whose check-out date has passed become Completed. Returns the count."""
+    """Close past stays without awarding loyalty to guests who never checked in."""
     today = today or date.today().isoformat()
-    return conn.execute("UPDATE reservations SET status='Completed' WHERE status='Confirmed' AND check_out < ?",
-                        (today,)).rowcount
+    completed = conn.execute("UPDATE reservations SET status='Completed' WHERE status='Confirmed' AND checked_in_at IS NOT NULL AND check_out < ?", (today,)).rowcount
+    no_shows = conn.execute("UPDATE reservations SET status='Cancelled', no_show=1 WHERE status='Confirmed' AND checked_in_at IS NULL AND check_out < ?", (today,)).rowcount
+    return completed + no_shows
 
 
 # ---------------------------------------------------------------- cancel and modify (FR-03)
@@ -898,6 +990,11 @@ def cancel_reservation(conn, reservation_id, actor_role, now=None, refund=None):
             raise BookingError("Reservation not found.", 404, "not_found")
         if r["status"] != "Confirmed":
             raise BookingError("Only a Confirmed reservation can be cancelled.", 409, "not_confirmed")
+        if r["checked_in_at"]:
+            raise BookingError("An active stay cannot be cancelled. Contact the front desk for early check-out.", 409, "already_checked_in")
+        if r["payment_status"] == "Pending":
+            conn.execute("UPDATE payment_intents SET status='Failed' WHERE reservation_id=? AND status='Pending'", (reservation_id,))
+            conn.execute("UPDATE reservations SET payment_status='Failed' WHERE reservation_id=?", (reservation_id,))
         import enhancements
         policy = enhancements.refund_preview(conn, reservation_id, now)
         # The published date-based policy applies consistently to guests and staff.
@@ -909,6 +1006,12 @@ def cancel_reservation(conn, reservation_id, actor_role, now=None, refund=None):
         if refunded > 0:
             conn.execute("INSERT INTO payments(reservation_id, amount, payment_method, payment_date, status) "
                          "VALUES (?,?,?, date('now'), 'Refunded')", (reservation_id, refunded, _last_method(conn, reservation_id)))
+            addon_rows = conn.execute("SELECT category,amount FROM revenue_lines WHERE reservation_id=?", (reservation_id,)).fetchall()
+            for addon in addon_rows:
+                reversal = round(float(addon["amount"]) * refund_rate / 100.0, 2)
+                if reversal:
+                    conn.execute("INSERT INTO revenue_adjustments(reservation_id,category,amount) VALUES(?,?,?)",
+                                 (reservation_id, addon["category"], -reversal))
         conn.execute("COMMIT")
         return {"reservation_id": reservation_id, "status": "Cancelled", "refunded": refunded, "refund_percent": refund_rate, "days_left": policy["days_left"], "late": policy["days_left"] <= 0}
     except BookingError:
@@ -930,15 +1033,28 @@ def modify_reservation(conn, reservation_id, new_check_in, new_check_out, actor_
             raise BookingError("Reservation not found.", 404, "not_found")
         if r["status"] != "Confirmed":
             raise BookingError("Only a Confirmed reservation can be changed.", 409, "not_confirmed")
+        if r["payment_status"] == "Pending":
+            raise BookingError("Complete payment before modifying this reservation.", 409, "payment_pending")
         if hours_until_checkin(r["check_in"], now) < FREE_CANCEL_HOURS and actor_role not in ("Manager", "Admin"):
             raise BookingError("Less than 24 hours before check-in: manager approval needed.", 403, "manager_approval")
-        # the guest keeps the rate they booked at, even if the manager changed the price list since
+        if r["checked_in_at"]:
+            raise BookingError("An active stay cannot be modified.", 409, "already_checked_in")
+        maintenance = conn.execute(
+            "SELECT 1 FROM maintenance_tickets WHERE room_id=? AND status IN ('Open','In Progress') AND start_date < ? AND expected_end_date >= ? LIMIT 1",
+            (r["room_id"], co, ci)).fetchone()
+        if maintenance:
+            raise BookingError("This room is under maintenance for the selected dates.", 409, "room_maintenance")
+        # Preserve the originally locked nightly rate, loyalty discount and add-ons.
         old_nights = (datetime.strptime(r["check_out"], "%Y-%m-%d") - datetime.strptime(r["check_in"], "%Y-%m-%d")).days
-        price = r["nightly_rate"] or (r["total_price"] / old_nights)
-        new_total = nights * price
-        conn.execute("UPDATE reservations SET check_in=?, check_out=?, total_price=? WHERE reservation_id=?",
-                     (ci, co, new_total, reservation_id))  # the trigger refuses an overlap
-        diff = new_total - r["total_price"]
+        price = r["nightly_rate"] or (r["total_price"] / max(1, old_nights))
+        base_total = nights * price
+        discount_percent = float(r["loyalty_discount"] or 0)
+        discount_amount = round(base_total * discount_percent / 100.0, 2)
+        addons_total = conn.execute("SELECT COALESCE(SUM(unit_price * quantity),0) FROM reservation_addons WHERE reservation_id=?", (reservation_id,)).fetchone()[0]
+        new_total = round(base_total - discount_amount + float(addons_total or 0), 2)
+        conn.execute("UPDATE reservations SET check_in=?, check_out=?, base_total=?, total_price=? WHERE reservation_id=?",
+                     (ci, co, base_total, new_total, reservation_id))  # trigger refuses overlap
+        diff = round(new_total - float(r["total_price"]), 2)
         method = _last_method(conn, reservation_id)
         if diff > 0:
             conn.execute("INSERT INTO payments(reservation_id, amount, payment_method, payment_date, status) "
@@ -1006,14 +1122,20 @@ def dashboard(conn, now=None, date_from=None, date_to=None):
     end_excl = (end + timedelta(days=1)).isoformat()      # a stay occupies the nights before its check-out day
 
     def occupancy(a, b_excl, nights):
-        capacity = rooms_available * nights
+        maintenance_days = conn.execute(
+            """SELECT COALESCE(SUM(MAX(0, julianday(MIN(date(expected_end_date,'+1 day'),?)) -
+                                      julianday(MAX(start_date,?)))),0)
+               FROM maintenance_tickets WHERE status IN ('Open','In Progress')
+                 AND start_date < ? AND date(expected_end_date,'+1 day') > ?""",
+            (b_excl, a, b_excl, a)).fetchone()[0]
+        capacity = max(0, rooms_available * nights - maintenance_days)
         booked = conn.execute(
             """SELECT COALESCE(SUM(MAX(0, julianday(MIN(check_out, ?)) - julianday(MAX(check_in, ?)))), 0)
                FROM reservations WHERE status IN ('Confirmed','Completed') AND check_out > ? AND check_in < ?""",
             (b_excl, a, a, b_excl)).fetchone()[0]
         return round(100.0 * booked / capacity, 1) if capacity else 0.0
 
-    rooms_available = conn.execute("SELECT COUNT(*) FROM rooms WHERE status='Available'").fetchone()[0]
+    rooms_available = conn.execute("SELECT COUNT(*) FROM rooms WHERE status!='Maintenance'").fetchone()[0]
     nights_in_period = (end - start).days + 1
     occupancy_period = occupancy(s_iso, end_excl, nights_in_period)
     horizon = (today + timedelta(days=30)).isoformat()
@@ -1024,10 +1146,15 @@ def dashboard(conn, now=None, date_from=None, date_to=None):
     net_expr = "SUM(CASE p.status WHEN 'Paid' THEN p.amount WHEN 'Refunded' THEN -p.amount ELSE 0 END)"
     revenue_total = conn.execute(f"SELECT COALESCE({net_expr}, 0) FROM payments p {pay_where}", pay_args).fetchone()[0]
     by_type = [dict(r) for r in conn.execute(
-        f"""SELECT rt.type_name, COALESCE({net_expr}, 0) AS revenue
-            FROM payments p JOIN reservations r ON r.reservation_id = p.reservation_id
-            JOIN rooms ro ON ro.room_id = r.room_id JOIN room_types rt ON rt.room_type_id = ro.room_type_id
-            {pay_where} GROUP BY rt.type_name ORDER BY revenue DESC""", pay_args).fetchall()]
+        f"""SELECT rt.type_name, SUM(x.net_amount - x.addon_net) AS revenue
+            FROM (SELECT p.reservation_id,
+                         SUM(CASE p.status WHEN 'Paid' THEN p.amount WHEN 'Refunded' THEN -p.amount ELSE 0 END) AS net_amount,
+                         COALESCE((SELECT SUM(amount) FROM revenue_lines rl WHERE rl.reservation_id=p.reservation_id),0) +
+                         COALESCE((SELECT SUM(amount) FROM revenue_adjustments ra WHERE ra.reservation_id=p.reservation_id),0) AS addon_net
+                  FROM payments p {pay_where} GROUP BY p.reservation_id) x
+            JOIN reservations r ON r.reservation_id=x.reservation_id
+            JOIN rooms ro ON ro.room_id=r.room_id JOIN room_types rt ON rt.room_type_id=ro.room_type_id
+            GROUP BY rt.type_name ORDER BY revenue DESC""", pay_args).fetchall()]
     most_booked = [dict(r) for r in conn.execute(
         f"""SELECT rt.type_name, COUNT(*) AS reservations
             FROM reservations r JOIN rooms ro ON ro.room_id = r.room_id JOIN room_types rt ON rt.room_type_id = ro.room_type_id
@@ -1053,9 +1180,9 @@ def dashboard(conn, now=None, date_from=None, date_to=None):
            WHERE r.status = 'Confirmed' AND r.check_in BETWEEN ? AND ?
            ORDER BY r.check_in, ro.room_number""",
         (today.isoformat(), (today + timedelta(days=7)).isoformat())).fetchall()]
-    blocked_sql = "SELECT COUNT(*) FROM audit_log WHERE action = 'double_booking_blocked'"
-    blocked = (conn.execute(blocked_sql + " AND substr(ts, 1, 10) BETWEEN ? AND ?", (s_iso, e_iso)).fetchone()[0]
-               if filtered else conn.execute(blocked_sql).fetchone()[0])
+    # The old counter was fed by guest-generated audit entries and was gameable.
+    # Until a trusted operational metric is introduced, report zero rather than a false KPI.
+    blocked = 0
     return {
         "first_reservation_date": first,
         "period": {"from": s_iso, "to": e_iso, "filtered": filtered, "nights": nights_in_period},
@@ -1068,10 +1195,11 @@ def dashboard(conn, now=None, date_from=None, date_to=None):
         "status_counts": counts,
         "revenue_by_type": by_type,
         "addon_revenue_by_type": [dict(r) for r in conn.execute(
-            "SELECT category, COALESCE(SUM(amount),0) AS revenue FROM revenue_lines " +
-            ("WHERE substr(created_at,1,10) BETWEEN ? AND " if filtered else "") +
-            ("? GROUP BY category ORDER BY revenue DESC" if filtered else "GROUP BY category ORDER BY revenue DESC"),
-            ([s_iso,e_iso] if filtered else [])).fetchall()],
+            "SELECT category,SUM(amount) AS revenue FROM ("
+            "SELECT category,amount,created_at FROM revenue_lines UNION ALL "
+            "SELECT category,amount,created_at FROM revenue_adjustments) " +
+            ("WHERE substr(created_at,1,10) BETWEEN ? AND ? " if filtered else "") +
+            "GROUP BY category ORDER BY revenue DESC", ([s_iso,e_iso] if filtered else [])).fetchall()],
         "most_booked_types": most_booked,
         "daily_revenue": daily,
         "arrivals_next_7_days": arrivals,

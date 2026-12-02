@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+passwords.txt
+
+# Local databases and backups (contain guest/staff data)
+data/*.db
+data/*.sqlite*
+data/*-wal
+data/*-shm
+backups/
+*.bak
+
+# Logs and generated artifacts
+*.log
+.coverage
+htmlcov/
