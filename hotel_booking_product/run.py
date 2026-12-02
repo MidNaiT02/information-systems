@@ -2,6 +2,27 @@
 import os
 import sys
 
+
+def load_local_env(path):
+    """Load simple KEY=VALUE entries from .env without overriding shell variables."""
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as env_file:
+        for raw in env_file:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key, value = key.strip(), value.strip()
+            if value[:1] in ("\"", "'") and value[-1:] == value[:1]:
+                value = value[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = value
+
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+load_local_env(os.path.join(ROOT, ".env"))
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "backend"))
 from backend import db      # noqa: E402
 from backend import server  # noqa: E402
@@ -18,9 +39,8 @@ if __name__ == "__main__":
                                              ("MANAGER_PASSWORD", os.environ.get("MANAGER_PASSWORD"))) if not value]
         if missing:
             raise SystemExit("Production mode requires FRONTDESK_PASSWORD and MANAGER_PASSWORD environment variables.")
-        if (os.environ["FRONTDESK_PASSWORD"] == "FrontDesk#2026" or
-                os.environ["MANAGER_PASSWORD"] == "Manager#2026"):
-            raise SystemExit("Do not use the published demo passwords in production. Set two unique staff passwords.")
+        if any(len(os.environ[name]) < 12 for name in ("FRONTDESK_PASSWORD", "MANAGER_PASSWORD")):
+            raise SystemExit("Production staff passwords must each be at least 12 characters long.")
     created = db.init_db(reset="--reset" in sys.argv, records=records,
                          demo_data=(not production and "--empty" not in sys.argv))
     if production:

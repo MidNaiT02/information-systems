@@ -211,7 +211,7 @@ class HousekeepingTests(FeatureBase):
         after_noon = datetime.combine(TODAY, time(13, 0))
         self.assertGreaterEqual(features.sweep_departures(self.conn, after_noon), 1)
         status = self.conn.execute("SELECT status,checked_out_at,no_show FROM reservations WHERE reservation_id=?", (reservation_id,)).fetchone()
-        self.assertEqual(status["status"], "Cancelled")
+        self.assertEqual(status["status"], "No-show")
         self.assertEqual(status["no_show"], 1)
         self.assertIsNone(status["checked_out_at"])
         self.assertEqual(self.conn.execute("SELECT housekeeping FROM rooms WHERE room_id=?", (rid,)).fetchone()[0], before)

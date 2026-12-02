@@ -1,0 +1,57 @@
+warning: in the working copy of 'hotel_booking_product/.gitignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/DEPLOYMENT.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/README.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/backend/db.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/backend/enhancements.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/backend/features.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/backend/schema.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/backend/security.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/backend/server.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/frontend/app.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/frontend/assistant.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/frontend/daltonism.html', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/frontend/gta-vi.html', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/frontend/index.html', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/frontend/marisol.html', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/frontend/marisol/marisol.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/frontend/music-player.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/frontend/official.html', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/run.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/tests/test_admin_syslog.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/tests/test_api.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/tests/test_db_protection.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/tests/test_features.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/tests/test_production_hardening.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/tests/ui/ui_features.test.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/tests/ui/ui_smoke.test.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/tools/backup.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'hotel_booking_product/tools/create_admin.py', LF will be replaced by CRLF the next time Git touches it
+ hotel_booking_product/.gitignore                   |  31 [32m+[m[31m-[m
+ hotel_booking_product/DEPLOYMENT.md                |  16 [32m+[m[31m-[m
+ hotel_booking_product/README.md                    | 418 [32m++++++++++[m[31m-----------[m
+ hotel_booking_product/backend/db.py                | 293 [32m+++++++++++[m[31m----[m
+ hotel_booking_product/backend/enhancements.py      |  96 [32m++++[m[31m-[m
+ hotel_booking_product/backend/features.py          |  22 [32m+[m[31m-[m
+ hotel_booking_product/backend/schema.sql           |  10 [32m+[m[31m-[m
+ hotel_booking_product/backend/security.py          |  20 [32m+[m[31m-[m
+ hotel_booking_product/backend/server.py            | 160 [32m++++++[m[31m--[m
+ hotel_booking_product/frontend/app.js              |  36 [32m+[m[31m-[m
+ hotel_booking_product/frontend/assistant.js        |   6 [32m+[m[31m-[m
+ hotel_booking_product/frontend/daltonism.html      |   1 [32m+[m
+ hotel_booking_product/frontend/gta-vi.html         |   1 [32m+[m
+ hotel_booking_product/frontend/index.html          |   1 [32m+[m
+ hotel_booking_product/frontend/marisol.html        |   1 [32m+[m
+ hotel_booking_product/frontend/marisol/marisol.js  |  11 [32m+[m[31m-[m
+ hotel_booking_product/frontend/music-player.js     |   5 [32m+[m[31m-[m
+ hotel_booking_product/frontend/official.html       |   1 [32m+[m
+ hotel_booking_product/run.py                       |  26 [32m+[m[31m-[m
+ hotel_booking_product/tests/test_admin_syslog.py   |   9 [32m+[m[31m-[m
+ hotel_booking_product/tests/test_api.py            | 109 [32m+++[m[31m---[m
+ hotel_booking_product/tests/test_db_protection.py  |  13 [32m+[m[31m-[m
+ hotel_booking_product/tests/test_features.py       |   2 [32m+[m[31m-[m
+ .../tests/test_production_hardening.py             |  19 [32m+[m[31m-[m
+ hotel_booking_product/tests/ui/ui_features.test.js |  10 [32m+[m[31m-[m
+ hotel_booking_product/tests/ui/ui_smoke.test.js    |  22 [32m+[m[31m-[m
+ hotel_booking_product/tools/backup.py              |  13 [32m+[m[31m-[m
+ hotel_booking_product/tools/create_admin.py        |  36 [32m+[m[31m-[m
+ 28 files changed, 879 insertions(+), 509 deletions(-)

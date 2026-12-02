@@ -1,5 +1,11 @@
 const { JSDOM } = require('jsdom');
 const BASE = process.env.BASE || 'http://127.0.0.1:8124';
+const FRONTDESK_PASSWORD = process.env.FRONTDESK_PASSWORD;
+const MANAGER_PASSWORD = process.env.MANAGER_PASSWORD;
+const CHANGE_PASSWORD = 'Change-' + require('crypto').randomBytes(24).toString('hex');
+const RESET_PASSWORD = 'Reset-' + require('crypto').randomBytes(24).toString('hex');
+const NEW_FRONTDESK_PASSWORD = 'Frontdesk-' + require('crypto').randomBytes(24).toString('hex');
+if (!FRONTDESK_PASSWORD || !MANAGER_PASSWORD) throw new Error('Set FRONTDESK_PASSWORD and MANAGER_PASSWORD in the test environment.');
 const fmt = d => d.toISOString().slice(0, 10);
 const plus = n => fmt(new Date(Date.now() + n * 86400000));
 let failures = 0;
@@ -98,7 +104,7 @@ const ask = async (w, q) => {
   check('API booking returns a pass', /^HB\d+-[0-9A-F]{6}$/.test(todayCode), JSON.stringify(today.pass));
 
   // ---- front desk: floor map, check-in, housekeeping
-  const s = await loginAs('frontdesk@hotel.example', 'FrontDesk#2026');
+  const s = await loginAs('frontdesk@hotel.example', FRONTDESK_PASSWORD);
   s.location.hash = '#/staff/floor';
   await until(() => s.document.querySelectorAll('.fm-tile').length > 0, 'floor map');
   check('floor map draws all 161 rooms on 9 floors', s.document.querySelectorAll('.fm-tile').length === 161 && s.document.querySelectorAll('.fm-floor').length === 9,
@@ -157,7 +163,7 @@ const ask = async (w, q) => {
   check('front desk is told prices are manager only', a.textContent.includes('Manager'), a.textContent);
 
   // ---- manager: price suggestions
-  const m = await loginAs('manager@hotel.example', 'Manager#2026');
+  const m = await loginAs('manager@hotel.example', MANAGER_PASSWORD);
   m.location.hash = '#/staff/prices';
   await until(() => m.document.querySelectorAll('.sugg').length > 0, 'suggestions');
   check('one suggestion card per room type', m.document.querySelectorAll('.sugg').length === 4, String(m.document.querySelectorAll('.sugg').length));

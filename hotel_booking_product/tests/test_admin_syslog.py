@@ -5,12 +5,15 @@ import sqlite3
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
+from test_env import FRONTDESK_PASSWORD, NEW_FRONTDESK_PASSWORD
 from test_api import Base, call
 
 
 class AdminSyslogTests(Base):
     def admin_session(self):
+        self.conn.execute("UPDATE app_context SET allow_admin_change=1 WHERE id=1")
         self.conn.execute("UPDATE staff SET is_admin=1 WHERE lower(email)=lower(?)", ("manager@hotel.example",))
+        self.conn.execute("UPDATE app_context SET allow_admin_change=0 WHERE id=1")
         return self.login("manager")
 
     def admin_call(self, token, csrf, method, path, body=None):
@@ -43,7 +46,7 @@ class AdminSyslogTests(Base):
         row = self.conn.execute("SELECT is_admin,role FROM staff WHERE staff_id=?", (frontdesk_id,)).fetchone()
         self.assertEqual((row["is_admin"], row["role"]), (1, "Manager"))
         status, login_data, _ = call("POST", "/api/auth/login", {
-            "email": "frontdesk@hotel.example", "password": "FrontDesk#2026"})
+            "email": "frontdesk@hotel.example", "password": FRONTDESK_PASSWORD})
         self.assertEqual(status, 200, login_data)
         self.assertEqual(login_data["user"]["role"], "Admin")
 
@@ -73,11 +76,11 @@ class AdminSyslogTests(Base):
         frontdesk_id = self.conn.execute("SELECT staff_id FROM staff WHERE email='frontdesk@hotel.example'").fetchone()[0]
         old_token, old_csrf = self.login("frontdesk")
         status, data, _ = self.admin_call(token, csrf, "POST", f"/api/admin/users/staff/{frontdesk_id}/password",
-                                         {"new_password": "NewFrontDeskPass987"})
+                                         {"new_password": NEW_FRONTDESK_PASSWORD})
         self.assertEqual(status, 200, data)
         status, data, _ = call("GET", "/api/staff/reservations", cookie=old_token)
         self.assertEqual(status, 401)
-        status, data, _ = call("POST", "/api/auth/login", {"email": "frontdesk@hotel.example", "password": "NewFrontDeskPass987"})
+        status, data, _ = call("POST", "/api/auth/login", {"email": "frontdesk@hotel.example", "password": NEW_FRONTDESK_PASSWORD})
         self.assertEqual(status, 200, data)
 
     def test_api_actions_are_logged_with_utc_timestamp_and_actor(self):

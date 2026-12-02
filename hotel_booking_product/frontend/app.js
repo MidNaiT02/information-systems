@@ -16,6 +16,11 @@
   const app = $('#app'), nav = $('#nav'), dlg = $('#dlg'), toastEl = $('#toast');
   const forcedTheme = document.documentElement.dataset.fixedTheme || '';
   const initialTheme = forcedTheme || localStorage.getItem('hotel-theme') || document.documentElement.dataset.theme || 'official';
+  const csrfMeta = document.querySelector('meta[name="csrf-token"]');
+  function setCsrfToken(token) {
+    state.csrf = token || null;
+    if (csrfMeta) csrfMeta.content = state.csrf || '';
+  }
   const state = { user: null, csrf: null, theme: initialTheme, afterDark: localStorage.getItem('gta-after-dark') === '1', search: null, filter: { status: '', q: '', from: '', to: '', order: 'desc', size: 50, page: 1 }, dash: { from: '', to: '' }, cal: { from: '', to: '' }, adminUsers: { q: '', role: '', status: '', page: 1, limit: 100 }, syslog: { q: '', role: '', outcome: '', action: '', from: '', to: '', page: 1, limit: 50 }, refreshAfterClose: false };
   document.documentElement.dataset.theme = state.theme;
   document.documentElement.dataset.afterDark = state.afterDark ? 'true' : 'false';
@@ -63,24 +68,28 @@
     constructor(data, status) { super(data.error || 'The request failed.'); this.data = data; this.status = status; this.code = data.code; }
   }
 
-  async function api(path, { method = 'GET', body } = {}) {
+  async function api(path, { method = 'GET', body, cache } = {}) {
     const headers = {};
     if (body !== undefined) headers['Content-Type'] = 'application/json';
-    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(String(method).toUpperCase()) && state.csrf) headers['X-CSRF-Token'] = state.csrf;
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(String(method).toUpperCase())) { const token = (csrfMeta && csrfMeta.content) || state.csrf; if (token) headers['X-CSRF-Token'] = token; }
     let res;
     try {
-      res = await fetch(path, { method, headers, credentials: 'same-origin', body: body !== undefined ? JSON.stringify(body) : undefined });
+      res = await fetch(path, { method, headers, credentials: 'same-origin', cache, body: body !== undefined ? JSON.stringify(body) : undefined });
     } catch (e) {
       throw new ApiError({ error: 'Cannot reach the server. Check the connection and try again.', code: 'network' }, 0);
     }
     let data = {};
     try { data = await res.json(); } catch (e) { /* no body */ }
     if (!res.ok) {
-      if (data.code === 'login_required') { state.user = null; state.csrf = null; renderNav(); }
+      if (data.code === 'login_required') { state.user = null; setCsrfToken(null); renderNav(); }
       throw new ApiError(data, res.status);
     }
     return data;
   }
+
+  // Shared transport for the assistant and music catalog. All API requests use
+  // this wrapper so future mutating requests inherit the session CSRF header.
+  window.hotelApi = api;
 
   // ---------------------------------------------------------------- dialog
   function openDialog(title, bodyHtml) {
@@ -191,7 +200,7 @@
     if (e.target.id === 'signin') { openGuestAuthDialog(); return; }
     if (e.target.id !== 'logout') return;
     try { await api('/api/auth/logout', { method: 'POST', body: {} }); } catch (err) { /* ignore */ }
-    state.user = null; state.csrf = null;
+    state.user = null; setCsrfToken(null);
     refreshAmbient();
     toast('You are logged out.');
     if (route()[0] === 'staff') render(); else renderNav();
@@ -740,11 +749,12 @@
         <div class="actions"><button class="btn" type="submit" id="guest-auth-submit">Sign in</button><button class="btn secondary" type="button" data-close>Close</button></div>
       </form>
       <button type="button" class="link" id="guest-forgot-password">Forgot password?</button>
-      <details class="demo loyalty-demo"><summary>Try the four loyalty demo accounts</summary>
-        <div class="demo-account"><b>None</b><span>demo.none@hotel.test</span><code>NoneTier#2026</code><small>0 stays · 0% discount</small></div>
-        <div class="demo-account"><b>Silver</b><span>demo.silver@hotel.test</span><code>SilverTier#2026</code><small>2 stays · 5% discount</small></div>
-        <div class="demo-account"><b>Gold</b><span>demo.gold@hotel.test</span><code>GoldTier#2026</code><small>5 stays · 8% discount</small></div>
-        <div class="demo-account"><b>Platinum</b><span>demo.platinum@hotel.test</span><code>PlatinumTier#2026</code><small>10 stays · 12% discount</small></div>
+      <details class="demo loyalty-demo"><summary>Demo loyalty profiles</summary>
+        <p class="meta">Four sample loyalty profiles are seeded for local demonstrations. To enable their sign-in accounts, set DEMO_NONE_PASSWORD, DEMO_SILVER_PASSWORD, DEMO_GOLD_PASSWORD and DEMO_PLATINUM_PASSWORD in your local .env file. Credentials are never displayed in the application.</p>
+        <div class="demo-account"><b>None</b><span>demo.none@hotel.test</span><small>0 stays · 0% discount</small></div>
+        <div class="demo-account"><b>Silver</b><span>demo.silver@hotel.test</span><small>2 stays · 5% discount</small></div>
+        <div class="demo-account"><b>Gold</b><span>demo.gold@hotel.test</span><small>5 stays · 8% discount</small></div>
+        <div class="demo-account"><b>Platinum</b><span>demo.platinum@hotel.test</span><small>10 stays · 12% discount</small></div>
       </details>`);
     let mode = 'login';
     const setMode = next => {
@@ -777,7 +787,7 @@
           : await api('/api/auth/guest-login', { method: 'POST', body: {
               email: f.elements.email.value, password: f.elements.password.value
             } });
-        state.user = d.user; state.csrf = d.csrf || null; dlg.close(); renderNav(); refreshAmbient();
+        state.user = d.user; setCsrfToken(d.csrf); dlg.close(); renderNav(); refreshAmbient();
         toast(`Welcome, ${d.user.name}. ${d.user.loyalty_tier || 'None'} loyalty tier.`);
         if (pendingBookingRoom) {
           const room = pendingBookingRoom;
@@ -965,7 +975,7 @@
       $('#login-error').innerHTML = '';
       try {
         const d = await api('/api/auth/login', { method: 'POST', body: { email: f.elements.email.value, password: f.elements.password.value } });
-        state.user = d.user; state.csrf = d.csrf;
+        state.user = d.user; setCsrfToken(d.csrf);
         toast(`Welcome, ${d.user.name}.`);
         const target = '#/staff/reservations';
         if (location.hash === target) render(); else location.hash = target;
@@ -1525,7 +1535,7 @@
   (async function init() {
     try {
       const me = await api('/api/auth/me');
-      if (me.user) { state.user = me.user; state.csrf = me.csrf; }
+      if (me.user) { state.user = me.user; setCsrfToken(me.csrf); }
     } catch (e) { /* the pages show their own errors */ }
     refreshAmbient();
     render();

@@ -853,9 +853,8 @@
     applyMotionSetting();
     root.dataset.source = 'local';
     try {
-      const response = await fetch('/static/music/catalog.json', { cache: 'no-cache' });
-      if (!response.ok) throw new Error('Music catalog could not be loaded.');
-      const catalog = await response.json();
+      if (typeof window.hotelApi !== 'function') throw new Error('The hotel API is not ready.');
+      const catalog = await window.hotelApi('/static/music/catalog.json', { cache: 'no-cache' });
       state.tracks = Array.isArray(catalog.playlists && catalog.playlists[config.pack]) ? catalog.playlists[config.pack] : [];
       let initialIndex = state.tracks.findIndex(track => String(track.id) === String(requestedTrackId));
       if (initialIndex < 0) initialIndex = 0;

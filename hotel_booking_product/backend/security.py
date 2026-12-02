@@ -10,10 +10,22 @@ SESSION_HOURS = 8
 _FMT = "%Y-%m-%d %H:%M:%S"
 
 
-def validate_csrf(expected_token, supplied_token):
-    """Constant-time validation for session-bound CSRF tokens."""
-    expected = str(expected_token or "")
-    supplied = str(supplied_token or "")
+def validate_csrf(session, headers):
+    """Validate a session-bound CSRF token using constant-time comparison.
+
+    ``session`` may be the authenticated session mapping (the preferred API) or
+    an expected token string for backwards compatibility with older callers.
+    ``headers`` may be a WSGI environ mapping or the supplied token string.
+    Origin validation is deliberately performed by the HTTP middleware, where
+    the request host and Fetch Metadata are available.
+    """
+    expected = session.get("csrf") if isinstance(session, dict) else session
+    if isinstance(headers, dict):
+        supplied = headers.get("HTTP_X_CSRF_TOKEN") or headers.get("X-CSRF-Token") or ""
+    else:
+        supplied = headers
+    expected = str(expected or "")
+    supplied = str(supplied or "")
     return bool(expected and supplied) and hmac.compare_digest(expected, supplied)
 
 

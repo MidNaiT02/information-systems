@@ -22,6 +22,7 @@ import db
 import features
 import security
 import enhancements
+import timeutil
 import music
 
 
@@ -31,6 +32,8 @@ GUEST_COOKIE = "guest_session"
 MAX_BODY = 100_000
 LOGIN_LIMIT, LOGIN_WINDOW = 5, 300          # 5 wrong passwords, then 5 minutes pause
 _failed = {}                                 # (scope, normalized email, client IP) -> timestamps
+_failed_ip = {}                              # (scope, client IP) -> timestamps
+IP_LOGIN_LIMIT = LOGIN_LIMIT
 TRUSTED_PROXIES = {x.strip() for x in os.environ.get("TRUSTED_PROXIES", "").split(",") if x.strip()}
 
 MUTATING_METHODS = frozenset(("POST", "PUT", "PATCH", "DELETE"))
@@ -51,8 +54,8 @@ class Ctx:
     def __init__(self, conn, method, path, query, body, user, params):
         self.conn, self.method, self.path = conn, method, path
         self.query, self.body, self.user, self.params = query, body, user, params
-        self.today = date.today()
-        self.now = datetime.now()
+        self.today = timeutil.hotel_today()
+        self.now = timeutil.hotel_now_naive()
         self.remote_ip = ""
         self.cookies = []          # extra Set-Cookie headers
         self.token = None          # staff session token, if any
@@ -75,7 +78,7 @@ def api_health(c):
 def api_search(c):
     ci, co = c.q("check_in"), c.q("check_out")
     ci, co, _ = db.parse_dates(ci, co)
-    db.require_not_past(ci, c.today)
+    db.require_booking_window(ci, co, c.today)
     try:
         guest_count = int(c.q("guests", "1"))
     except (TypeError, ValueError):
@@ -90,7 +93,9 @@ def api_search(c):
 def api_book(c):
     b = c.body
     ci, co, _ = db.parse_dates(b.get("check_in", ""), b.get("check_out", ""))
-    db.require_not_past(ci, c.today)
+    db.require_booking_window(ci, co, c.today)
+    if "add_ons" in b and not isinstance(b["add_ons"], list):
+        raise db.BookingError("Booking extras must be a list of valid extra names.", 422, "bad_addon")
     guest_id = None
     full_name, phone, email = b.get("full_name", ""), b.get("phone", ""), b.get("email", "")
     if c.user and c.user.get("role") == "Guest":
@@ -102,10 +107,14 @@ def api_book(c):
         if account_guest is None:
             raise db.BookingError("Your guest account could not be found. Please sign in again.", 401, "login_required")
         full_name, phone, email = account_guest["full_name"], account_guest["phone"], account_guest["email"]
+    room_value = b.get("room_id")
+    if isinstance(room_value, bool) or not (isinstance(room_value, int) or
+            (isinstance(room_value, str) and re.fullmatch(r"[1-9][0-9]*", room_value))):
+        raise db.BookingError("Use the internal numeric room ID.", 400, "bad_room_id")
     try:
-        res = db.book_room(c.conn, b.get("room_id"), ci, co, str(b.get("method", "")),
+        res = db.book_room(c.conn, room_value, ci, co, str(b.get("method", "")),
                            full_name, phone, email, guest_id=guest_id,
-                           simulate_payment_failure=(bool(b.get("simulate_payment_failure")) and os.environ.get("APP_ENV", "development").lower() != "production"), add_ons=b.get("add_ons", []), guest_count=b.get("guest_count", 1))
+                           simulate_payment_failure=(bool(b.get("simulate_payment_failure")) and os.environ.get("APP_ENV", "development").lower() == "test"), add_ons=b.get("add_ons", []), guest_count=b.get("guest_count", 1))
     except db.BookingError as e:
         if e.code in ("room_unavailable", "room_maintenance"):
             try:
@@ -165,47 +174,90 @@ def uses_default_password(conn, staff_id):
 def _throttle_key(scope, email, ip):
     return (str(scope), str(email).strip().lower(), str(ip or "unknown"))
 
+
+def _ip_throttle_key(scope, ip):
+    return (str(scope), str(ip or "unknown"))
+
+
+def _fresh_attempts(value, now):
+    try:
+        return [float(x) for x in str(value or "").split(",") if now - float(x) < LOGIN_WINDOW]
+    except (TypeError, ValueError):
+        return []
+
+
+def _prune_persistent_limits(conn, now):
+    """Remove expired attempts from both persistent buckets (TTL = LOGIN_WINDOW)."""
+    for row in conn.execute("SELECT scope,email,ip_address,attempts FROM auth_rate_limits").fetchall():
+        fresh = _fresh_attempts(row["attempts"], now)
+        if fresh:
+            if len(fresh) != len(str(row["attempts"]).split(",")):
+                conn.execute("UPDATE auth_rate_limits SET attempts=? WHERE scope=? AND email=? AND ip_address=?",
+                             (",".join(map(str, fresh)), row["scope"], row["email"], row["ip_address"]))
+        else:
+            conn.execute("DELETE FROM auth_rate_limits WHERE scope=? AND email=? AND ip_address=?",
+                         (row["scope"], row["email"], row["ip_address"]))
+    for row in conn.execute("SELECT scope,ip_address,attempts FROM auth_rate_limits_ip").fetchall():
+        fresh = _fresh_attempts(row["attempts"], now)
+        if fresh:
+            if len(fresh) != len(str(row["attempts"]).split(",")):
+                conn.execute("UPDATE auth_rate_limits_ip SET attempts=? WHERE scope=? AND ip_address=?",
+                             (",".join(map(str, fresh)), row["scope"], row["ip_address"]))
+        else:
+            conn.execute("DELETE FROM auth_rate_limits_ip WHERE scope=? AND ip_address=?",
+                         (row["scope"], row["ip_address"]))
+
+
 def _throttled(scope, email, ip, conn=None):
     now = time.time()
+    email_key, ip_key = _throttle_key(scope, email, ip), _ip_throttle_key(scope, ip)
     if os.environ.get("APP_ENV", "development").lower() == "production" and conn is not None:
-        # Prune expired timestamps from the persistent limiter as well as the dev cache.
-        for saved in conn.execute("SELECT scope,email,ip_address,attempts FROM auth_rate_limits").fetchall():
-            try: fresh = [float(x) for x in saved["attempts"].split(",") if now-float(x)<LOGIN_WINDOW]
-            except (TypeError,ValueError): fresh=[]
-            if fresh:
-                if len(fresh) != len(saved["attempts"].split(",")):
-                    conn.execute("UPDATE auth_rate_limits SET attempts=? WHERE scope=? AND email=? AND ip_address=?", (",".join(map(str,fresh)),saved["scope"],saved["email"],saved["ip_address"]))
-            else:
-                conn.execute("DELETE FROM auth_rate_limits WHERE scope=? AND email=? AND ip_address=?", (saved["scope"],saved["email"],saved["ip_address"]))
-        row = conn.execute("SELECT attempts FROM auth_rate_limits WHERE scope=? AND email=? AND ip_address=?", _throttle_key(scope,email,ip)).fetchone()
-        recent = []
-        if row:
-            try: recent = [float(x) for x in row["attempts"].split(",") if now-float(x)<LOGIN_WINDOW]
-            except (TypeError,ValueError): recent=[]
-        return len(recent) >= LOGIN_LIMIT
+        _prune_persistent_limits(conn, now)
+        email_row = conn.execute(
+            "SELECT attempts FROM auth_rate_limits WHERE scope=? AND email=? AND ip_address=?", email_key).fetchone()
+        ip_row = conn.execute(
+            "SELECT attempts FROM auth_rate_limits_ip WHERE scope=? AND ip_address=?", ip_key).fetchone()
+        return (len(_fresh_attempts(email_row["attempts"], now)) >= LOGIN_LIMIT if email_row else False) or \
+               (len(_fresh_attempts(ip_row["attempts"], now)) >= IP_LOGIN_LIMIT if ip_row else False)
+
     for key, stamps in list(_failed.items()):
         fresh = [t for t in stamps if now - t < LOGIN_WINDOW]
         if fresh: _failed[key] = fresh
         else: _failed.pop(key, None)
-    return len(_failed.get(_throttle_key(scope,email,ip), [])) >= LOGIN_LIMIT
+    for key, stamps in list(_failed_ip.items()):
+        fresh = [t for t in stamps if now - t < LOGIN_WINDOW]
+        if fresh: _failed_ip[key] = fresh
+        else: _failed_ip.pop(key, None)
+    return len(_failed.get(email_key, [])) >= LOGIN_LIMIT or len(_failed_ip.get(ip_key, [])) >= IP_LOGIN_LIMIT
+
 
 def _record_failure(scope, email, ip, conn=None):
-    key = _throttle_key(scope,email,ip)
+    email_key, ip_key = _throttle_key(scope, email, ip), _ip_throttle_key(scope, ip)
     now = time.time()
     if os.environ.get("APP_ENV", "development").lower() == "production" and conn is not None:
-        row = conn.execute("SELECT attempts FROM auth_rate_limits WHERE scope=? AND email=? AND ip_address=?", key).fetchone()
-        try: recent = [float(x) for x in row["attempts"].split(",") if now-float(x)<LOGIN_WINDOW] if row else []
-        except (TypeError,ValueError): recent=[]
-        recent.append(now)
-        conn.execute("INSERT INTO auth_rate_limits(scope,email,ip_address,attempts) VALUES(?,?,?,?) ON CONFLICT(scope,email,ip_address) DO UPDATE SET attempts=excluded.attempts", (*key, ",".join(map(str,recent))))
+        email_row = conn.execute("SELECT attempts FROM auth_rate_limits WHERE scope=? AND email=? AND ip_address=?", email_key).fetchone()
+        ip_row = conn.execute("SELECT attempts FROM auth_rate_limits_ip WHERE scope=? AND ip_address=?", ip_key).fetchone()
+        email_attempts = _fresh_attempts(email_row["attempts"], now) if email_row else []
+        ip_attempts = _fresh_attempts(ip_row["attempts"], now) if ip_row else []
+        email_attempts.append(now); ip_attempts.append(now)
+        conn.execute("INSERT INTO auth_rate_limits(scope,email,ip_address,attempts) VALUES(?,?,?,?) "
+                     "ON CONFLICT(scope,email,ip_address) DO UPDATE SET attempts=excluded.attempts",
+                     (*email_key, ",".join(map(str, email_attempts))))
+        conn.execute("INSERT INTO auth_rate_limits_ip(scope,ip_address,attempts) VALUES(?,?,?) "
+                     "ON CONFLICT(scope,ip_address) DO UPDATE SET attempts=excluded.attempts",
+                     (*ip_key, ",".join(map(str, ip_attempts))))
     else:
-        _failed.setdefault(key, []).append(now)
+        _failed.setdefault(email_key, []).append(now)
+        _failed_ip.setdefault(ip_key, []).append(now)
+
 
 def _clear_failures(scope, email, ip, conn=None):
-    key = _throttle_key(scope,email,ip)
+    """Clear the email-specific bucket only; successful logins do not erase IP history."""
+    key = _throttle_key(scope, email, ip)
     _failed.pop(key, None)
     if conn is not None and os.environ.get("APP_ENV", "development").lower() == "production":
         conn.execute("DELETE FROM auth_rate_limits WHERE scope=? AND email=? AND ip_address=?", key)
+
 
 def api_login(c):
     security.end_guest_session(c.conn, c.guest_token)
@@ -523,7 +575,7 @@ def api_staff_cancel(c):
 def api_staff_modify(c):
     rid = int(c.params[0])
     ci, co, _ = db.parse_dates(c.body.get("check_in", ""), c.body.get("check_out", ""))
-    db.require_not_past(ci, c.today)
+    db.require_booking_window(ci, co, c.today)
     result = db.modify_reservation(c.conn, rid, ci, co, c.user["role"], c.now)
     db.audit(c.conn, c.user["email"], "modify", f"reservation {rid} to {ci}..{co}")
     return 200, result
@@ -534,6 +586,14 @@ def api_staff_calendar(c):
     if not start or not end:
         raise db.BookingError("Give both 'from' and 'to' dates (YYYY-MM-DD).", 400, "bad_dates")
     return 200, db.get_calendar_data(c.conn, start, end)
+
+
+def api_staff_cancel_addon(c):
+    rid, addon_key = int(c.params[0]), c.params[1]
+    result = enhancements.cancel_addon(c.conn, rid, addon_key)
+    db.audit(c.conn, c.user["email"], "addon_cancelled",
+             f"reservation {rid}: {addon_key}, refund {result['refunded']:.2f}")
+    return 200, result
 
 
 def api_staff_emails(c):
@@ -582,6 +642,15 @@ def api_staff_check_out(c):
     rid = int(c.params[0])
     d = features.check_out(c.conn, rid, c.now)
     db.audit(c.conn, c.user["email"], "check_out", f"reservation {rid}, room {d['room_number']} is now Dirty")
+    return 200, d
+
+
+def api_staff_early_check_out(c):
+    """Staff-only early departure: completes the stay and writes an audit record."""
+    rid = int(c.params[0])
+    d = features.check_out(c.conn, rid, c.now, early=True)
+    db.audit(c.conn, c.user["email"], "early_check_out", f"reservation {rid}, room {d['room_number']}")
+    d["status"] = "Completed"
     return 200, d
 
 
@@ -759,10 +828,19 @@ def api_admin_user_role(c):
         raise db.BookingError("You cannot change your own administrator role.", 400, "self_role_change")
     if target["is_admin"] and target["is_active"] and role != "Admin" and _active_admin_count(c.conn) <= 1:
         raise db.BookingError("The last active administrator cannot be demoted.", 400, "last_admin")
-    if role == "Admin":
-        c.conn.execute("UPDATE staff SET role='Manager', is_admin=1 WHERE staff_id=?", (uid,))
-    else:
-        c.conn.execute("UPDATE staff SET role=?, is_admin=0 WHERE staff_id=?", (role, uid))
+    c.conn.execute("BEGIN IMMEDIATE")
+    try:
+        c.conn.execute("UPDATE app_context SET allow_admin_change=1 WHERE id=1")
+        if role == "Admin":
+            c.conn.execute("UPDATE staff SET role='Manager', is_admin=1 WHERE staff_id=?", (uid,))
+        else:
+            c.conn.execute("UPDATE staff SET role=?, is_admin=0 WHERE staff_id=?", (role, uid))
+        c.conn.execute("UPDATE app_context SET allow_admin_change=0 WHERE id=1")
+        c.conn.execute("COMMIT")
+    except Exception:
+        if c.conn.in_transaction:
+            c.conn.execute("ROLLBACK")
+        raise
     return 200, {"ok": True, "role": role}
 
 
@@ -862,6 +940,10 @@ def api_confirm_pending_payment(c):
             raise db.BookingError("Pending payment not found.", 404, "not_found")
         if row["payment_status"] != "Pending" or row["intent_status"] != "Pending":
             raise db.BookingError("This payment is no longer pending.", 409, "payment_not_pending")
+        reservation = c.conn.execute("SELECT room_id,check_in,check_out FROM reservations WHERE reservation_id=?", (rid,)).fetchone()
+        import services
+        services.assert_room_available(c.conn, reservation["room_id"], reservation["check_in"], reservation["check_out"],
+                                       exclude_reservation_id=rid)
         if not row["hold_expires_at"] or row["hold_expires_at"] <= datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"):
             c.conn.execute("UPDATE payment_intents SET status='Expired' WHERE reservation_id=?", (rid,))
             c.conn.execute("UPDATE reservations SET status='Cancelled',payment_status='Expired' WHERE reservation_id=?", (rid,))
@@ -920,7 +1002,9 @@ ROUTES = [  # method, regex, handler, access ("public", "staff", "manager", "adm
     ("GET", r"/api/staff/passes/lookup", api_staff_pass_lookup, "staff"),
     ("POST", r"/api/staff/reservations/(\d+)/check-in", api_staff_check_in, "staff"),
     ("POST", r"/api/staff/reservations/(\d+)/check-out", api_staff_check_out, "staff"),
+    ("POST", r"/api/staff/reservations/(\d+)/early-check-out", api_staff_early_check_out, "staff"),
     ("GET", r"/api/manager/price-suggestions", api_manager_price_suggestions, "manager"),
+    ("POST", r"/api/staff/reservations/(\d+)/addons/([a-z_]+)/cancel", api_staff_cancel_addon, "staff"),
     ("GET", r"/api/staff/emails", api_staff_emails, "staff"),
     ("POST", r"/api/staff/emails/(\d+)/resend", api_staff_resend_email, "staff"),
     ("POST", r"/api/auth/password", api_change_password, "staff"),
@@ -1157,8 +1241,7 @@ def app(environ, start_response):
                 raise db.BookingError("Administrator access is required.", 403, "forbidden")
         if method in MUTATING_METHODS:
             # All authenticated state-changing requests require the current session CSRF token.
-            if user is not None and not security.validate_csrf(
-                    user.get("csrf"), environ.get("HTTP_X_CSRF_TOKEN")):
+            if user is not None and not security.validate_csrf(user, environ):
                 raise db.BookingError("Security check failed. Reload the page and try again.", 403, "bad_csrf")
 
             # Pre-session login/registration endpoints are protected by browser origin metadata.
@@ -1217,9 +1300,10 @@ def _background_maintenance(stop_event):
         try:
             conn = db.connect()
             db.complete_past_reservations(conn)
-            features.sweep_departures(conn, datetime.now())
+            features.sweep_departures(conn, timeutil.hotel_now_naive())
             if os.environ.get("ENABLE_PAYMENT_HOLDS", "0") == "1":
                 db.expire_payment_holds(conn)
+            db.deliver_pending_emails(conn)
         except Exception:
             traceback.print_exc(file=sys.stderr)
         finally:

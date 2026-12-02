@@ -13,6 +13,10 @@ import unittest
 from unittest.mock import patch
 from datetime import date, datetime, timedelta
 
+from test_env import (FRONTDESK_PASSWORD, MANAGER_PASSWORD, DEMO_PASSWORDS, GUEST_PASSWORD,
+                      GUEST_ALT_PASSWORD, GUEST_RESET_PASSWORD, GUEST_RESET_NEW_PASSWORD,
+                      CHANGED_PASSWORD)
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "backend"))
 import db        # noqa: E402
 import security  # noqa: E402
@@ -21,14 +25,14 @@ import enhancements  # noqa: E402
 
 security.ITERATIONS = 2000   # faster password hashing for the tests only
 
-FAR = date.today() + timedelta(days=500)       # dates far away from the demo data
+FAR = date.today() + timedelta(days=250)       # dates far away from the demo data
 
 
 def d(n):
     return (FAR + timedelta(days=n)).isoformat()
 
 
-def call(method, path, body=None, cookie=None, csrf=None, content_type="application/json", cookie_name="session"):
+def call(method, path, body=None, cookie=None, csrf=None, content_type="application/json", cookie_name="session", origin=None, host=None, fetch_site=None):
     raw = json.dumps(body).encode() if body is not None else b""
     path_only, _, qs = path.partition("?")
     env = {"REQUEST_METHOD": method, "PATH_INFO": path_only, "QUERY_STRING": qs,
@@ -38,6 +42,12 @@ def call(method, path, body=None, cookie=None, csrf=None, content_type="applicat
         env["HTTP_COOKIE"] = f"{cookie_name}={cookie}"
     if csrf:
         env["HTTP_X_CSRF_TOKEN"] = csrf
+    if origin:
+        env["HTTP_ORIGIN"] = origin
+    if host:
+        env["HTTP_HOST"] = host
+    if fetch_site:
+        env["HTTP_SEC_FETCH_SITE"] = fetch_site
     out = {}
 
     def start_response(status, headers):
@@ -59,6 +69,7 @@ class Base(unittest.TestCase):
         self.conn = db.connect()
         self._guest_auth_cache = {}
         server._failed.clear()
+        server._failed_ip.clear()
 
     def tearDown(self):
         self.conn.close()
@@ -79,7 +90,7 @@ class Base(unittest.TestCase):
         key = email.strip().lower()
         if key in self._guest_auth_cache:
             return self._guest_auth_cache[key]
-        password = "GuestTestPassword9"
+        password = GUEST_PASSWORD
         status, data, headers = call("POST", "/api/auth/register", {
             "full_name": name or "Anna Test", "phone": phone or "+77001234567",
             "email": email, "password": password})
@@ -105,8 +116,8 @@ class Base(unittest.TestCase):
         return call("POST", "/api/bookings", body, cookie=token, csrf=csrf, cookie_name="guest_session")
 
     def login(self, who="manager"):
-        email, pw = {"manager": ("manager@hotel.example", "Manager#2026"),
-                     "frontdesk": ("frontdesk@hotel.example", "FrontDesk#2026")}[who]
+        email, pw = {"manager": ("manager@hotel.example", MANAGER_PASSWORD),
+                     "frontdesk": ("frontdesk@hotel.example", FRONTDESK_PASSWORD)}[who]
         status, data, headers = call("POST", "/api/auth/login", {"email": email, "password": pw})
         self.assertEqual(status, 200, data)
         cookie = [v for k, v in headers if k == "Set-Cookie"][0].split(";")[0].split("=", 1)[1]
@@ -119,7 +130,7 @@ class SearchAndBookingTests(Base):
 
     def test_invalid_addon_payload_returns_client_error(self):
         status, data, _ = self.book(email="badaddons@example.kz", add_ons=3)
-        self.assertEqual((status, data["code"]), (400, "bad_addon"))
+        self.assertEqual((status, data["code"]), (422, "bad_addon"))
         status, data, _ = self.book(email="duplicateaddons@example.kz", add_ons=["breakfast", "breakfast"])
         self.assertEqual((status, data["code"]), (400, "duplicate_addon"))
 
@@ -237,11 +248,11 @@ class SearchAndBookingTests(Base):
         self.assertNotIn("105", [r["room_number"] for r in data["rooms"]])   # maintenance
 
     def test_search_filters_rooms_by_guest_capacity(self):
-        status, data, _ = call("GET", f"/api/rooms/search?check_in={d(600)}&check_out={d(602)}&guests=3")
+        status, data, _ = call("GET", f"/api/rooms/search?check_in={d(100)}&check_out={d(102)}&guests=3")
         self.assertEqual(status, 200, data)
         self.assertEqual(data["guest_count"], 3)
         self.assertTrue(all(int(room["capacity"]) >= 3 for room in data["rooms"]))
-        status, error, _ = call("GET", f"/api/rooms/search?check_in={d(600)}&check_out={d(602)}&guests=9")
+        status, error, _ = call("GET", f"/api/rooms/search?check_in={d(100)}&check_out={d(102)}&guests=9")
         self.assertEqual((status, error["code"]), (400, "bad_guest_count"))
 
     def test_maintenance_room_is_rejected(self):
@@ -260,7 +271,8 @@ class SearchAndBookingTests(Base):
         """Transaction: a failed payment leaves no reservation, guest or email behind"""
         self.guest_session("new@example.kz")
         before = [self.count(t) for t in ("reservations", "guests", "emails", "payments")]
-        status, data, _ = self.book(email="new@example.kz", simulate_payment_failure=True)
+        with patch.dict(os.environ, {"APP_ENV": "test"}):
+            status, data, _ = self.book(email="new@example.kz", simulate_payment_failure=True)
         self.assertEqual((status, data["code"]), (402, "payment_failed"))
         self.assertEqual([self.count(t) for t in ("reservations", "guests", "emails", "payments")], before)
 
@@ -408,7 +420,7 @@ class SecurityTests(Base):
         self.assertEqual(call("POST", "/api/auth/login", {"email": "nobody@hotel.example", "password": "x"})[0], 401)
 
     def test_login_cookie_is_http_only_and_same_site(self):
-        _, _, headers = call("POST", "/api/auth/login", {"email": "manager@hotel.example", "password": "Manager#2026"})
+        _, _, headers = call("POST", "/api/auth/login", {"email": "manager@hotel.example", "password": MANAGER_PASSWORD})
         cookie = [v for k, v in headers if k == "Set-Cookie"][0]
         self.assertIn("HttpOnly", cookie)
         self.assertIn("SameSite=Lax", cookie)
@@ -416,7 +428,7 @@ class SecurityTests(Base):
     def test_login_is_blocked_after_five_wrong_passwords(self):
         for _ in range(5):
             call("POST", "/api/auth/login", {"email": "manager@hotel.example", "password": "bad"})
-        status, data, _ = call("POST", "/api/auth/login", {"email": "manager@hotel.example", "password": "Manager#2026"})
+        status, data, _ = call("POST", "/api/auth/login", {"email": "manager@hotel.example", "password": MANAGER_PASSWORD})
         self.assertEqual((status, data["code"]), (429, "too_many_attempts"))
 
     def test_logout_ends_the_session(self):
@@ -469,7 +481,7 @@ class SecurityTests(Base):
         for r in rows:
             self.assertEqual(len(r["password_hash"]), 64)
             self.assertNotIn("2026", r["password_hash"] + r["salt"])
-        raw = sum(1 for (t,) in self.conn.execute("SELECT password_hash FROM staff") if t in ("Manager#2026", "FrontDesk#2026"))
+        raw = sum(1 for (t,) in self.conn.execute("SELECT password_hash FROM staff") if t in (MANAGER_PASSWORD, FRONTDESK_PASSWORD))
         self.assertEqual(raw, 0)
 
     def test_session_tokens_are_stored_hashed(self):
@@ -565,7 +577,7 @@ class GuestAccountTests(Base):
         data = b"".join(server.app(env, start_response))
         return out["status"], json.loads(data), out["headers"]
 
-    def register_guest(self, email, name="Guest Account", password="GuestPassword8"):
+    def register_guest(self, email, name="Guest Account", password=GUEST_PASSWORD):
         with patch.dict(os.environ, {"SMTP_HOST": ""}):
             return self.guest_call("POST", "/api/auth/register", {
                 "full_name": name, "phone": "+77001234567", "email": email, "password": password})
@@ -585,7 +597,7 @@ class GuestAccountTests(Base):
     def test_guest_login_and_staff_routes_remain_protected(self):
         self.register_guest("new.guest@example.kz")
         status, data, headers = self.guest_call("POST", "/api/auth/guest-login", {
-            "email": "new.guest@example.kz", "password": "GuestPassword8"})
+            "email": "new.guest@example.kz", "password": GUEST_PASSWORD})
         self.assertEqual(status, 200, data)
         token = next(v for k, v in headers if k == "Set-Cookie" and v.startswith("guest_session=")).split(";", 1)[0].split("=", 1)[1]
         status, denied, _ = self.guest_call("GET", "/api/staff/reservations", cookie=token)
@@ -594,10 +606,10 @@ class GuestAccountTests(Base):
 
     def test_all_four_demo_loyalty_accounts_login_with_the_expected_tier(self):
         demo = [
-            ("demo.none@hotel.test", "NoneTier#2026", "None", 0, 0, 0, "Silver", 2),
-            ("demo.silver@hotel.test", "SilverTier#2026", "Silver", 2, 5, 2, "Gold", 3),
-            ("demo.gold@hotel.test", "GoldTier#2026", "Gold", 5, 8, 5, "Platinum", 5),
-            ("demo.platinum@hotel.test", "PlatinumTier#2026", "Platinum", 10, 12, 10, None, 0),
+            ("demo.none@hotel.test", DEMO_PASSWORDS["None"], "None", 0, 0, 0, "Silver", 2),
+            ("demo.silver@hotel.test", DEMO_PASSWORDS["Silver"], "Silver", 2, 5, 2, "Gold", 3),
+            ("demo.gold@hotel.test", DEMO_PASSWORDS["Gold"], "Gold", 5, 8, 5, "Platinum", 5),
+            ("demo.platinum@hotel.test", DEMO_PASSWORDS["Platinum"], "Platinum", 10, 12, 10, None, 0),
         ]
         for email, password, tier, stays, discount, history_count, next_tier, stays_to_next in demo:
             status, data, headers = self.guest_call("POST", "/api/auth/guest-login",
@@ -646,7 +658,7 @@ class GuestAccountTests(Base):
         self.assertEqual(status, 400)
         self.assertEqual(data["code"], "weak_password")
         self.assertEqual(self.register_guest("new.guest@example.kz")[0], 201)
-        status, data, _ = self.guest_call("POST", "/api/auth/register", dict(base, password="GuestPassword9"))
+        status, data, _ = self.guest_call("POST", "/api/auth/register", dict(base, password=GUEST_ALT_PASSWORD))
         self.assertEqual(status, 400)
         self.assertEqual(data["code"], "registration_unavailable")
 
@@ -655,26 +667,26 @@ class GuestAccountTests(Base):
                           ("Legacy Guest", "+77001234567", "already-booked@example.kz"))
         status, data, _ = self.guest_call("POST", "/api/auth/register", {
             "full_name": "New Account", "phone": "+77001234567",
-            "email": "already-booked@example.kz", "password": "StrongPassword123"})
+            "email": "already-booked@example.kz", "password": GUEST_ALT_PASSWORD})
         self.assertEqual((status, data["code"]), (400, "registration_unavailable"))
         self.assertEqual(self.count("guest_accounts"), 4)  # only pre-existing demo accounts
 
     def test_guest_password_change_requires_csrf_and_revokes_other_sessions(self):
-        status, data, headers = self.register_guest("guest-pass@example.kz", password="StrongPassword123")
+        status, data, headers = self.register_guest("guest-pass@example.kz", password=GUEST_ALT_PASSWORD)
         self.assertEqual(status, 201, data)
         guest_cookie = [v for k, v in headers if k == "Set-Cookie" and v.startswith("guest_session=")][0].split(";", 1)[0].split("=", 1)[1]
         csrf = data["csrf"]
-        bad = call("POST", "/api/auth/guest-password", {"current": "StrongPassword123", "new": "AnotherStrong123"},
+        bad = call("POST", "/api/auth/guest-password", {"current": GUEST_ALT_PASSWORD, "new": GUEST_RESET_NEW_PASSWORD},
                    guest_cookie, cookie_name="guest_session")
         self.assertEqual((bad[0], bad[1]["code"]), (403, "bad_csrf"))
-        good = call("POST", "/api/auth/guest-password", {"current": "StrongPassword123", "new": "AnotherStrong123"},
+        good = call("POST", "/api/auth/guest-password", {"current": GUEST_ALT_PASSWORD, "new": GUEST_RESET_NEW_PASSWORD},
                     guest_cookie, csrf, cookie_name="guest_session")
         self.assertEqual(good[0], 200, good[1])
-        self.assertIsNone(security.check_guest_login(self.conn, "guest-pass@example.kz", "StrongPassword123"))
-        self.assertIsNotNone(security.check_guest_login(self.conn, "guest-pass@example.kz", "AnotherStrong123"))
+        self.assertIsNone(security.check_guest_login(self.conn, "guest-pass@example.kz", GUEST_ALT_PASSWORD))
+        self.assertIsNotNone(security.check_guest_login(self.conn, "guest-pass@example.kz", GUEST_RESET_NEW_PASSWORD))
 
     def test_guest_session_exposes_csrf_on_auth_me(self):
-        status, data, headers = self.register_guest("guest-csrf@example.kz", password="StrongPassword123")
+        status, data, headers = self.register_guest("guest-csrf@example.kz", password=GUEST_ALT_PASSWORD)
         self.assertEqual(status, 201)
         guest_cookie = [v for k, v in headers if k == "Set-Cookie" and v.startswith("guest_session=")][0].split(";", 1)[0].split("=", 1)[1]
         status, me, _ = call("GET", "/api/auth/me", cookie=guest_cookie, cookie_name="guest_session")
@@ -723,7 +735,7 @@ class GuestAccountTests(Base):
         self.assertEqual((bad, result["code"]), (403, "bad_csrf"))
 
     def test_guest_password_reset_uses_email_code_and_revokes_sessions(self):
-        self.register_guest("reset@example.kz", password="OriginalPassword123")
+        self.register_guest("reset@example.kz", password=GUEST_RESET_PASSWORD)
         delivered = []
         with patch.dict(os.environ, {"SMTP_HOST": "smtp.test"}), \
              patch.object(db, "send_transactional_email", side_effect=lambda to, subject, body: delivered.append(body)):
@@ -731,13 +743,13 @@ class GuestAccountTests(Base):
             self.assertEqual(status, 200, data)
             code = re.search(r"code is: (\d{8})", delivered[-1]).group(1)
             wrong = self.guest_call("POST", "/api/auth/guest-password-reset/confirm", {
-                "email": "reset@example.kz", "code": "00000000", "new_password": "NewStrongPassword123"})
+                "email": "reset@example.kz", "code": "00000000", "new_password": GUEST_RESET_NEW_PASSWORD})
             self.assertEqual((wrong[0], wrong[1]["code"]), (400, "bad_reset_code"))
             good = self.guest_call("POST", "/api/auth/guest-password-reset/confirm", {
-                "email": "reset@example.kz", "code": code, "new_password": "NewStrongPassword123"})
+                "email": "reset@example.kz", "code": code, "new_password": GUEST_RESET_NEW_PASSWORD})
             self.assertEqual(good[0], 200, good[1])
-        self.assertIsNone(security.check_guest_login(self.conn, "reset@example.kz", "OriginalPassword123"))
-        self.assertIsNotNone(security.check_guest_login(self.conn, "reset@example.kz", "NewStrongPassword123"))
+        self.assertIsNone(security.check_guest_login(self.conn, "reset@example.kz", GUEST_RESET_PASSWORD))
+        self.assertIsNotNone(security.check_guest_login(self.conn, "reset@example.kz", GUEST_RESET_NEW_PASSWORD))
 
 
 class DatabaseRuleTests(Base):
@@ -975,7 +987,8 @@ class FiveThousandRecordsTests(unittest.TestCase):
         db.init_db(db.DB_PATH, reset=True)          # default size: 5,000 reservations
         cls.conn = db.connect()
         server._failed.clear()
-        _, data, headers = call("POST", "/api/auth/login", {"email": "frontdesk@hotel.example", "password": "FrontDesk#2026"})
+        server._failed_ip.clear()
+        _, data, headers = call("POST", "/api/auth/login", {"email": "frontdesk@hotel.example", "password": FRONTDESK_PASSWORD})
         cls.cookie = [v for k, v in headers if k == "Set-Cookie"][0].split(";")[0].split("=", 1)[1]
 
     @classmethod
@@ -1058,7 +1071,7 @@ class FiveThousandRecordsTests(unittest.TestCase):
         self.assertLess((datetime.now() - t0).total_seconds() / 50, 0.5)
 
     def test_dashboard_works_with_5000_reservations(self):
-        _, _, headers = call("POST", "/api/auth/login", {"email": "manager@hotel.example", "password": "Manager#2026"})
+        _, _, headers = call("POST", "/api/auth/login", {"email": "manager@hotel.example", "password": MANAGER_PASSWORD})
         mc = [v for k, v in headers if k == "Set-Cookie"][0].split(";")[0].split("=", 1)[1]
         status, dash, _ = call("GET", "/api/manager/dashboard", cookie=mc)
         self.assertEqual(status, 200)
@@ -1113,7 +1126,8 @@ class AddRecordsTests(unittest.TestCase):
         conn = db.connect()
         db.add_demo_records(conn, 1000)
         server._failed.clear()
-        _, _, headers = call("POST", "/api/auth/login", {"email": "frontdesk@hotel.example", "password": "FrontDesk#2026"})
+        server._failed_ip.clear()
+        _, _, headers = call("POST", "/api/auth/login", {"email": "frontdesk@hotel.example", "password": FRONTDESK_PASSWORD})
         cookie = [v for k, v in headers if k == "Set-Cookie"][0].split(";")[0].split("=", 1)[1]
         _, data, _ = call("GET", "/api/staff/reservations?page_size=100&page=15", cookie=cookie)
         self.assertEqual((data["total"], data["pages"], len(data["reservations"])), (1500, 15, 100))
@@ -1184,43 +1198,43 @@ class ImprovementTests(Base):
     def test_demo_accounts_are_flagged_until_the_password_is_changed(self):
         cookie, csrf = self.login("frontdesk")
         self.assertTrue(call("GET", "/api/auth/me", cookie=cookie)[1]["user"]["default_password"])
-        status, _, _ = call("POST", "/api/auth/password", {"current": "FrontDesk#2026", "new": "Better-pass-2027"}, cookie=cookie, csrf=csrf)
+        status, _, _ = call("POST", "/api/auth/password", {"current": FRONTDESK_PASSWORD, "new": CHANGED_PASSWORD}, cookie=cookie, csrf=csrf)
         self.assertEqual(status, 200)
         self.assertFalse(call("GET", "/api/auth/me", cookie=cookie)[1]["user"]["default_password"])
 
     def test_changed_password_works_and_the_old_one_does_not(self):
         cookie, csrf = self.login("manager")
-        call("POST", "/api/auth/password", {"current": "Manager#2026", "new": "Another-pass-77"}, cookie=cookie, csrf=csrf)
-        self.assertEqual(call("POST", "/api/auth/login", {"email": "manager@hotel.example", "password": "Manager#2026"})[0], 401)
-        self.assertEqual(call("POST", "/api/auth/login", {"email": "manager@hotel.example", "password": "Another-pass-77"})[0], 200)
+        call("POST", "/api/auth/password", {"current": MANAGER_PASSWORD, "new": CHANGED_PASSWORD}, cookie=cookie, csrf=csrf)
+        self.assertEqual(call("POST", "/api/auth/login", {"email": "manager@hotel.example", "password": MANAGER_PASSWORD})[0], 401)
+        self.assertEqual(call("POST", "/api/auth/login", {"email": "manager@hotel.example", "password": CHANGED_PASSWORD})[0], 200)
 
     def test_password_rules_are_enforced(self):
         cookie, csrf = self.login("manager")
         for bad, code in (("short1", "weak_password"), ("onlyletterspassword", "weak_password"),
-                          ("1234567890123", "weak_password"), ("Manager#2026", "same_password")):
-            status, data, _ = call("POST", "/api/auth/password", {"current": "Manager#2026", "new": bad}, cookie=cookie, csrf=csrf)
+                          ("1234567890123", "weak_password"), (MANAGER_PASSWORD, "same_password")):
+            status, data, _ = call("POST", "/api/auth/password", {"current": MANAGER_PASSWORD, "new": bad}, cookie=cookie, csrf=csrf)
             self.assertEqual((status, data["code"]), (400, code), bad)
-        status, data, _ = call("POST", "/api/auth/password", {"current": "wrong", "new": "Valid-pass-123"}, cookie=cookie, csrf=csrf)
+        status, data, _ = call("POST", "/api/auth/password", {"current": "wrong", "new": CHANGED_PASSWORD}, cookie=cookie, csrf=csrf)
         self.assertEqual((status, data["code"]), (403, "wrong_password"))
 
     def test_changing_the_password_ends_the_other_sessions(self):
         first, _ = self.login("manager")
         second, csrf2 = self.login("manager")
-        call("POST", "/api/auth/password", {"current": "Manager#2026", "new": "Third-pass-555"}, cookie=second, csrf=csrf2)
+        call("POST", "/api/auth/password", {"current": MANAGER_PASSWORD, "new": CHANGED_PASSWORD}, cookie=second, csrf=csrf2)
         self.assertEqual(call("GET", "/api/manager/dashboard", cookie=first)[0], 401)
         self.assertEqual(call("GET", "/api/manager/dashboard", cookie=second)[0], 200)
 
     def test_guessing_the_current_password_is_limited(self):
         cookie, csrf = self.login("manager")
         for _ in range(5):
-            call("POST", "/api/auth/password", {"current": "guess", "new": "Valid-pass-123"}, cookie=cookie, csrf=csrf)
-        status, data, _ = call("POST", "/api/auth/password", {"current": "Manager#2026", "new": "Valid-pass-123"}, cookie=cookie, csrf=csrf)
+            call("POST", "/api/auth/password", {"current": "guess", "new": CHANGED_PASSWORD}, cookie=cookie, csrf=csrf)
+        status, data, _ = call("POST", "/api/auth/password", {"current": MANAGER_PASSWORD, "new": CHANGED_PASSWORD}, cookie=cookie, csrf=csrf)
         self.assertEqual((status, data["code"]), (429, "too_many_attempts"))
 
     def test_password_change_needs_login_and_csrf(self):
         self.assertEqual(call("POST", "/api/auth/password", {"current": "a", "new": "b"})[0], 401)
         cookie, _ = self.login("manager")
-        self.assertEqual(call("POST", "/api/auth/password", {"current": "Manager#2026", "new": "Valid-pass-123"}, cookie=cookie)[0], 403)
+        self.assertEqual(call("POST", "/api/auth/password", {"current": MANAGER_PASSWORD, "new": CHANGED_PASSWORD}, cookie=cookie)[0], 403)
 
     # ---- CSV export
     def test_manager_can_download_the_reservations_as_csv(self):
@@ -1345,7 +1359,8 @@ class EmptyDatabaseTests(unittest.TestCase):
         db.init_db(db.DB_PATH, reset=True, demo_data=False)
         self.conn = db.connect()
         server._failed.clear()
-        _, data, headers = call("POST", "/api/auth/login", {"email": "manager@hotel.example", "password": "Manager#2026"})
+        server._failed_ip.clear()
+        _, data, headers = call("POST", "/api/auth/login", {"email": "manager@hotel.example", "password": MANAGER_PASSWORD})
         self.cookie = [v for k, v in headers if k == "Set-Cookie"][0].split(";")[0].split("=", 1)[1]
 
     def tearDown(self):
@@ -1369,7 +1384,7 @@ class EmptyDatabaseTests(unittest.TestCase):
         _, rooms, _ = call("GET", f"/api/rooms/search?check_in={ci}&check_out={co}")
         room = rooms["rooms"][0]["room_id"]
         reg_status, reg, reg_headers = call("POST", "/api/auth/register", {"full_name": "First Guest",
-            "phone": "+77001234567", "email": "first@example.kz", "password": "FirstGuestPassword9"})
+            "phone": "+77001234567", "email": "first@example.kz", "password": GUEST_PASSWORD})
         self.assertEqual(reg_status, 201, reg)
         guest_cookie = next(v for k, v in reg_headers if k == "Set-Cookie" and v.startswith("guest_session=" )).split(";", 1)[0].split("=", 1)[1]
         status, booking, _ = call("POST", "/api/bookings", {"room_id": room, "check_in": ci, "check_out": co,

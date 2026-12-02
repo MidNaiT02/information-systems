@@ -8,10 +8,8 @@
   let role = GUEST, loggedIn = false;
 
   const get = async path => {
-    const res = await fetch(path, { credentials: 'same-origin' });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || 'The request failed.');
-    return data;
+    if (typeof window.hotelApi !== 'function') throw new Error('The hotel API is not ready.');
+    return window.hotelApi(path);
   };
   const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   const money = n => Math.round(Number(n) || 0).toLocaleString(({ kz: 'kk-KZ', ru: 'ru-RU', en: 'en-US' }[window.hotelCurrentLanguage ? window.hotelCurrentLanguage() : 'kz'] || 'kk-KZ')) + ' KZT';

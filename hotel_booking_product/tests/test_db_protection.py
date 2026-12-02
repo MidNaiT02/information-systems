@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "backend"))
+from test_env import FRONTDESK_PASSWORD, MANAGER_PASSWORD
 import db  # noqa: E402
 
 
@@ -17,11 +18,16 @@ class DatabaseProtectionTests(unittest.TestCase):
             db.init_db(path=path, demo_data=False)
             conn = db.connect(path)
             try:
-                conn.execute("INSERT INTO audit_log(actor, action) VALUES ('test','created')")   # adding still works
+                conn.execute("INSERT INTO audit_log(actor, action) VALUES ('test','created')")   # compatibility view appends to canonical table
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM audit_events WHERE action='created'").fetchone()[0], 1)
                 with self.assertRaises(sqlite3.DatabaseError):
                     conn.execute("UPDATE audit_log SET action='changed'")
                 with self.assertRaises(sqlite3.DatabaseError):
                     conn.execute("DELETE FROM audit_log")
+                with self.assertRaises(sqlite3.DatabaseError):
+                    conn.execute("UPDATE audit_events SET action='changed'")
+                with self.assertRaises(sqlite3.DatabaseError):
+                    conn.execute("DELETE FROM audit_events")
             finally:
                 conn.close()
             if os.name == "posix":
@@ -57,8 +63,8 @@ class DatabaseProtectionTests(unittest.TestCase):
             path = os.path.join(temp, "hotel.db")
             db.init_db(path=path, demo_data=False)
             conn = db.connect(path)
-            conn.execute("DROP TRIGGER audit_no_update")
-            conn.execute("DROP TRIGGER audit_no_delete")
+            conn.execute("DROP TRIGGER audit_log_compat_update")
+            conn.execute("DROP TRIGGER audit_log_compat_delete")
             conn.close()
             db.init_db(path=path, demo_data=False)          # existing database -> migrate()
             conn = db.connect(path)
@@ -66,6 +72,7 @@ class DatabaseProtectionTests(unittest.TestCase):
                 conn.execute("INSERT INTO audit_log(actor, action) VALUES ('test','created')")
                 with self.assertRaises(sqlite3.DatabaseError):
                     conn.execute("DELETE FROM audit_log")
+                self.assertEqual(conn.execute("SELECT type FROM sqlite_master WHERE name='audit_log'").fetchone()[0], 'view')
             finally:
                 conn.close()
 

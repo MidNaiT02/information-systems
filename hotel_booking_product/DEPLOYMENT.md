@@ -16,17 +16,17 @@ Install the production WSGI server dependency:
 
 ## 2. First start and passwords
 
-1. Set production mode and unique staff passwords before starting the application. Both variables must be present on every production start. On a legacy database, known demo staff passwords are automatically rotated to these values; staff passwords that were already changed are preserved:
+1. Set production mode and inject unique staff passwords from your deployment secret store before starting the application. Both variables must be present and at least 12 characters long. On the first production start after this release, the one-time credential-provisioning migration writes those configured values to the seeded staff accounts and revokes existing staff sessions. Example environment-variable names are shown below; supply the actual values through your operating system or secret manager, not in this document:
 
-        $env:APP_ENV = "production"
-        $env:FRONTDESK_PASSWORD = "your-own-long-password-1"
-        $env:MANAGER_PASSWORD   = "another-long-password-2"
-        py run.py
+        APP_ENV=production
+        FRONTDESK_PASSWORD=(set securely outside the repository)
+        MANAGER_PASSWORD=(set securely outside the repository)
+        COOKIE_SECURE=1
+        python run.py
 
-   Production mode creates an empty hotel database and uses Waitress. It does not seed demo guests or demo reservations,
-   and startup never prints passwords. Do not put real secrets in source files or shared `.env` files.
+   Production mode uses Waitress and does not seed demo guests or demo reservations. Startup never prints passwords. Do not commit `.env` or copy it into shared source-control folders.
 2. Keep the app bound to `127.0.0.1:8000` and put the HTTPS reverse proxy described below in front of it.
-3. Do not expose a database containing fictional demo reservations or guest data. Back it up and initialise a clean production database unless the database contains real hotel data you intend to keep. During production startup, known demo loyalty guest accounts are disabled and still-default staff passwords are rotated from the environment variables.
+3. Do not expose a database containing fictional demo reservations or guest data. Back it up and initialise a clean production database unless the database contains real hotel data you intend to keep. During production startup, demo loyalty guest accounts are removed and the first-run production credential migration provisions staff passwords from the environment variables.
 
    This creates the rooms and the two staff accounts and nothing else. The first real booking is reservation number 1.
 

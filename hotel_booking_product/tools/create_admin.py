@@ -22,37 +22,20 @@ def main():
     # seeded staff passwords as run.py.
     if not os.path.exists(db.DB_PATH):
         production = os.environ.get("APP_ENV", "development").lower() == "production"
+        missing = [key for key in ("FRONTDESK_PASSWORD", "MANAGER_PASSWORD") if not os.environ.get(key)]
+        if missing:
+            raise SystemExit("Set FRONTDESK_PASSWORD and MANAGER_PASSWORD before creating the initial database.")
         if production:
             missing = [key for key in ("FRONTDESK_PASSWORD", "MANAGER_PASSWORD") if not os.environ.get(key)]
             if missing:
                 raise SystemExit("Production database setup requires FRONTDESK_PASSWORD and MANAGER_PASSWORD.")
-            if os.environ["FRONTDESK_PASSWORD"] == "FrontDesk#2026" or os.environ["MANAGER_PASSWORD"] == "Manager#2026":
-                raise SystemExit("Production staff passwords must not use the published demo credentials.")
+            if len(os.environ["FRONTDESK_PASSWORD"]) < 12 or len(os.environ["MANAGER_PASSWORD"]) < 12:
+                raise SystemExit("Production staff passwords must each be at least 12 characters long.")
         db.init_db(demo_data=not production)
         if production:
             conn = db.connect()
-            try:
-                db.harden_production_accounts(conn)
-            finally:
-                conn.close()
-
-    print("Create Hotel Booking Administrator")
-    name = input("Full name: ").strip()
-    email = input("Email: ").strip().lower()
-    if len(name) < 2 or len(name) > 100:
-        raise SystemExit("Name must be 2–100 characters.")
-    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or len(email) > 100:
-        raise SystemExit("Enter a valid email address.")
-    password = getpass.getpass("New administrator password (10+ characters): ")
-    confirm = getpass.getpass("Confirm password: ")
-    if password != confirm:
-        raise SystemExit("Passwords do not match.")
-    problem = security.password_problem(password, email)
-    if problem:
-        raise SystemExit(problem)
-
-    conn = db.connect()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         staff = conn.execute("SELECT staff_id FROM staff WHERE lower(email)=lower(?)", (email,)).fetchone()
         guest = conn.execute(
             "SELECT 1 FROM guest_accounts a JOIN guests g USING(guest_id) WHERE lower(g.email)=lower(?)",
@@ -61,6 +44,7 @@ def main():
         if guest:
             raise SystemExit("This email belongs to a guest account. Choose a separate administrator email.")
         salt, digest = security.hash_password(password)
+        conn.execute("UPDATE app_context SET allow_admin_change=1 WHERE id=1")
         if staff:
             conn.execute("""UPDATE staff SET full_name=?, role='Manager', is_admin=1,
                               is_active=1, salt=?, password_hash=? WHERE staff_id=?""",
@@ -72,8 +56,14 @@ def main():
                               VALUES (?,'Manager',?,'',?,?,1,1,datetime('now'))""",
                          (name, email, salt, digest))
             result = "Administrator account created."
+        conn.execute("UPDATE app_context SET allow_admin_change=0 WHERE id=1")
+        conn.execute("COMMIT")
         print(result)
         print("Sign in through the Staff page. Admin Users and Syslog are now available.")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     finally:
         conn.close()
 

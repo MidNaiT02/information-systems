@@ -29,7 +29,7 @@ CREATE TABLE reservations (
   room_id        INTEGER NOT NULL REFERENCES rooms(room_id),
   check_in       DATE NOT NULL,
   check_out      DATE NOT NULL,
-  status         TEXT NOT NULL CHECK (status IN ('Confirmed','Cancelled','Completed')),
+  status         TEXT NOT NULL CHECK (status IN ('Confirmed','Cancelled','Completed','No-show')),
   total_price    REAL NOT NULL DEFAULT 0 CHECK (total_price >= 0),  -- price saved at booking time
   nightly_rate   REAL NOT NULL DEFAULT 0 CHECK (nightly_rate >= 0), -- rate per night locked at booking time
   guest_count    INTEGER NOT NULL DEFAULT 1 CHECK (guest_count >= 1),
@@ -73,14 +73,6 @@ CREATE TABLE emails (
   channel        TEXT,
   created_at     TEXT NOT NULL DEFAULT (datetime('now')),
   sent_at        TEXT
-);
-
-CREATE TABLE audit_log (
-  log_id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts     TEXT NOT NULL DEFAULT (datetime('now')),
-  actor  TEXT NOT NULL,
-  action TEXT NOT NULL,
-  detail TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX idx_res_room_dates ON reservations(room_id, check_in, check_out);

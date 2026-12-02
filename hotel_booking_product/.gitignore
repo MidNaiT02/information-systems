@@ -1,25 +1,40 @@
-# Python
+# Python and test caches
 __pycache__/
 *.py[cod]
 .pytest_cache/
-.venv/
-venv/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
-# Secrets and local configuration
+# Local secrets and configuration (keep the template only)
 .env
 .env.*
 !.env.example
 passwords.txt
+*.pem
+*.key
 
-# Local databases and backups (contain guest/staff data)
+# Local databases and private application data
+/data/
 data/*.db
 data/*.sqlite*
 data/*-wal
 data/*-shm
 backups/
 *.bak
+*.dump
 
-# Logs and generated artifacts
+# Private course materials / local Git metadata
+SE/
+
+# Node and virtual environments
+node_modules/
+.venv/
+venv/
+
+# Runtime logs and generated output
 *.log
-.coverage
-htmlcov/
+*.tmp
+.DS_Store
+Thumbs.db

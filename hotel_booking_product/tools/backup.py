@@ -52,11 +52,14 @@ def make_backup(db_path=None, out_dir=None, keep=14, now=None):
     work = tempfile.mkdtemp()
     try:
         snapshot = os.path.join(work, "snapshot.db")
-        src, dst = sqlite3.connect(db_path), sqlite3.connect(snapshot)
-        with dst:
-            src.backup(dst)                      # a consistent copy even if someone is using the database
-        src.close()
-        dst.close()
+        # VACUUM INTO creates a compact, transactionally consistent snapshot and
+        # reads committed WAL content. Escape the destination as a SQL string literal.
+        escaped_snapshot = snapshot.replace("'", "''")
+        src = sqlite3.connect(db_path, timeout=30)
+        try:
+            src.execute(f"VACUUM INTO '{escaped_snapshot}'")
+        finally:
+            src.close()
         ok, counts = integrity(snapshot)
         if not ok:
             raise SystemExit("The database failed its integrity check, so no backup was made.")

@@ -1,6 +1,7 @@
 """Hotel enhancements: loyalty, add-ons, maintenance, reviews and refund policy."""
 from datetime import date, datetime
 import sqlite3
+import timeutil
 
 TIERS = ((10, "Platinum", 12), (5, "Gold", 8), (2, "Silver", 5), (0, "None", 0))
 ADDONS = {"breakfast": ("Breakfast", 6000), "airport_transfer": ("Airport transfer", 12000), "late_checkout": ("Late check-out", 5000)}
@@ -31,6 +32,9 @@ def init(conn):
     ''')
     conn.execute("CREATE INDEX IF NOT EXISTS idx_maintenance_room_dates ON maintenance_tickets(room_id,status,start_date,expected_end_date)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_res_addons_reservation ON reservation_addons(reservation_id)")
+    addon_cols = {r[1] for r in conn.execute("PRAGMA table_info(reservation_addons)")}
+    if "cancelled_at" not in addon_cols:
+        conn.execute("ALTER TABLE reservation_addons ADD COLUMN cancelled_at TEXT NULL")
     cols={r[1] for r in conn.execute('PRAGMA table_info(reservations)')}
     for name, decl in [('loyalty_tier', "TEXT NOT NULL DEFAULT 'None'"),('loyalty_discount', 'REAL NOT NULL DEFAULT 0'),('base_total','REAL NOT NULL DEFAULT 0')]:
         if name not in cols: conn.execute(f'ALTER TABLE reservations ADD COLUMN {name} {decl}')
@@ -64,7 +68,7 @@ def loyalty_progress(conn, guest_id):
 
 def refund_percent(check_in, now=None):
     """Policy: 4+ days=100%; 2-3 days=95%; 1 day=90%; check-in day=80%; after check-in=0%."""
-    now=now or datetime.now()
+    now=now or timeutil.hotel_now_naive()
     days=(date.fromisoformat(check_in)-now.date()).days
     if days>=4: pct=100
     elif days>=2: pct=95
@@ -99,23 +103,43 @@ def loyalty_counts(conn):
     return {'members':counts,'total_guests':len(rows)}
 
 def create_ticket(conn, room_id, reason, start, end, room_number=None):
-    if not reason.strip() or date.fromisoformat(end)<date.fromisoformat(start): raise ValueError('Provide a reason and a valid date range')
+    """Create a maintenance block atomically after checking confirmed stays."""
+    if not str(reason).strip():
+        raise ValueError('Provide a reason and a valid date range')
+    try:
+        start_day, end_day = date.fromisoformat(str(start)), date.fromisoformat(str(end))
+    except (TypeError, ValueError):
+        raise ValueError('Provide a reason and a valid date range')
+    if end_day < start_day:
+        raise ValueError('Provide a reason and a valid date range')
     if room_number is not None:
         found=conn.execute('SELECT room_id FROM rooms WHERE room_number=?',(str(room_number),)).fetchone()
     else:
-        try: numeric_id=int(room_id)
-        except (TypeError,ValueError): raise ValueError('Provide a valid internal room ID')
+        try:
+            if isinstance(room_id, bool) or not (isinstance(room_id, int) or (isinstance(room_id, str) and room_id.isdigit())):
+                raise ValueError
+            numeric_id=int(room_id)
+        except (TypeError,ValueError):
+            raise ValueError('Provide a valid internal room ID')
         found=conn.execute('SELECT room_id FROM rooms WHERE room_id=?',(numeric_id,)).fetchone()
-    if not found: raise ValueError('Room not found')
+    if not found:
+        raise ValueError('Room not found')
     room_id=found['room_id']
-    ticket_overlap=conn.execute("SELECT ticket_id FROM maintenance_tickets WHERE room_id=? AND status IN ('Open','In Progress') AND start_date < date(?, '+1 day') AND date(expected_end_date, '+1 day') > ? LIMIT 1",(room_id,end,start)).fetchone()
-    if ticket_overlap:
-        raise ValueError(f"Maintenance overlaps existing ticket #{ticket_overlap['ticket_id']}")
-    overlap=conn.execute("SELECT reservation_id FROM reservations WHERE room_id=? AND status='Confirmed' AND check_in < date(?, '+1 day') AND check_out > ? LIMIT 1",(room_id,end,start)).fetchone()
-    if overlap:
-        raise ValueError(f"Maintenance overlaps confirmed reservation #{overlap['reservation_id']}; reschedule the stay or obtain manager approval first")
-    cur=conn.execute("INSERT INTO maintenance_tickets(room_id,reason,start_date,expected_end_date) VALUES(?,?,?,?)",(room_id,reason.strip(),start,end))
-    return cur.lastrowid
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        ticket_overlap=conn.execute("SELECT ticket_id FROM maintenance_tickets WHERE room_id=? AND status IN ('Open','In Progress') AND start_date <= ? AND expected_end_date >= ? LIMIT 1",(room_id,end_day.isoformat(),start_day.isoformat())).fetchone()
+        if ticket_overlap:
+            raise ValueError(f"Maintenance overlaps existing ticket #{ticket_overlap['ticket_id']}")
+        # A ticket blocks whole calendar days, including its expected end date.
+        overlap=conn.execute("SELECT reservation_id FROM reservations WHERE room_id=? AND status='Confirmed' AND check_in <= ? AND check_out > ? LIMIT 1",(room_id,end_day.isoformat(),start_day.isoformat())).fetchone()
+        if overlap:
+            raise ValueError(f"Maintenance overlaps confirmed reservation #{overlap['reservation_id']}; reschedule the stay or obtain manager approval first")
+        cur=conn.execute("INSERT INTO maintenance_tickets(room_id,reason,start_date,expected_end_date) VALUES(?,?,?,?)",(room_id,str(reason).strip(),start_day.isoformat(),end_day.isoformat()))
+        conn.execute('COMMIT')
+        return cur.lastrowid
+    except Exception:
+        if conn.in_transaction: conn.execute('ROLLBACK')
+        raise
 
 def active_maintenance(conn, room_id, day):
     return conn.execute("SELECT 1 FROM maintenance_tickets WHERE room_id=? AND status IN ('Open','In Progress') AND start_date<=? AND expected_end_date>=? LIMIT 1",(room_id,day,day)).fetchone() is not None
@@ -135,3 +159,49 @@ def submit_review(conn, reservation_id, pass_code, rating, comment):
 
 def room_ratings(conn):
     return {r['room_id']:{'average_rating':round(r['avg'],2),'review_count':r['n']} for r in conn.execute('SELECT ro.room_id,AVG(v.rating) avg,COUNT(*) n FROM reviews v JOIN reservations r USING(reservation_id) JOIN rooms ro USING(room_id) GROUP BY ro.room_id')}
+
+
+def cancel_addon(conn, reservation_id, addon_key, now=None):
+    """Cancel one booked extra using a negative ledger row; preserve the source row."""
+    from datetime import timezone
+    import db
+    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        reservation = conn.execute(
+            "SELECT status,payment_status,total_price FROM reservations WHERE reservation_id=?",
+            (reservation_id,)).fetchone()
+        if reservation is None:
+            raise db.BookingError("Reservation not found.", 404, "not_found")
+        if reservation["status"] != "Confirmed":
+            raise db.BookingError("Only a confirmed reservation can have extras cancelled.", 409, "not_confirmed")
+        if reservation["payment_status"] != "Paid":
+            raise db.BookingError("Extras can be cancelled only after payment is confirmed.", 409, "payment_not_paid")
+        addon = conn.execute(
+            "SELECT addon_key,quantity,unit_price,cancelled_at FROM reservation_addons WHERE reservation_id=? AND addon_key=?",
+            (reservation_id, addon_key)).fetchone()
+        if addon is None:
+            raise db.BookingError("Booking extra not found.", 404, "addon_not_found")
+        if addon["cancelled_at"]:
+            raise db.BookingError("This booking extra has already been cancelled.", 409, "addon_already_cancelled")
+        amount = round(float(addon["unit_price"]) * int(addon["quantity"]), 2)
+        method = conn.execute(
+            "SELECT payment_method FROM payments WHERE reservation_id=? ORDER BY payment_id DESC LIMIT 1",
+            (reservation_id,)).fetchone()
+        payment_method = method[0] if method else "Card"
+        category = ADDONS.get(addon_key, (addon_key,))[0]
+        conn.execute("UPDATE reservation_addons SET cancelled_at=? WHERE reservation_id=? AND addon_key=?",
+                     (stamp, reservation_id, addon_key))
+        conn.execute("INSERT INTO revenue_adjustments(reservation_id,category,amount,created_at) VALUES(?,?,?,?)",
+                     (reservation_id, category, -amount, stamp))
+        conn.execute("INSERT INTO payments(reservation_id,amount,payment_method,payment_date,status) VALUES(?,?,?,date('now'),'Refunded')",
+                     (reservation_id, amount, payment_method))
+        new_total = round(max(0.0, float(reservation["total_price"]) - amount), 2)
+        conn.execute("UPDATE reservations SET total_price=? WHERE reservation_id=?", (new_total, reservation_id))
+        conn.execute("COMMIT")
+        return {"reservation_id": reservation_id, "addon_key": addon_key,
+                "refunded": amount, "total_price": new_total, "cancelled_at": stamp}
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise

@@ -1,0 +1,5 @@
+room_type,capacity,price_per_night_kzt,room_count
+Standard,2,25000,100
+Deluxe,3,40000,50
+Suite,4,70000,10
+President,6,150000,1

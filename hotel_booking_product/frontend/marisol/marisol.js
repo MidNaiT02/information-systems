@@ -18,8 +18,11 @@
   const t = key => (T[state.lang] && T[state.lang][key]) || T.kz[key] || key;
   function toast(message, error=false) { const el=$('#mar-toast'); el.textContent=message; el.classList.toggle('show',true); el.style.borderColor=error?'#ff6b4a':'#0e0e12'; clearTimeout(toast.timer); toast.timer=setTimeout(()=>el.classList.remove('show'),3500); }
   class MarError extends Error { constructor(data,status){super(data.error || t('failed'));this.data=data;this.status=status;this.code=data.code;} }
+  const csrfMeta = document.querySelector('meta[name="csrf-token"]');
+  function setCsrfToken(token) { state.csrf=token || null; if(csrfMeta) csrfMeta.content=state.csrf || ''; }
   async function api(path,{method='GET',body}={}) {
-    const headers={}; if(body!==undefined) headers['Content-Type']='application/json'; if(method==='POST' && state.csrf) headers['X-CSRF-Token']=state.csrf;
+    const headers={}; if(body!==undefined) headers['Content-Type']='application/json';
+    if(['POST','PUT','PATCH','DELETE'].includes(String(method).toUpperCase())) { const token=(csrfMeta && csrfMeta.content) || state.csrf; if(token) headers['X-CSRF-Token']=token; }
     let response; try { response=await fetch(path,{method,headers,credentials:'same-origin',body:body!==undefined?JSON.stringify(body):undefined}); }
     catch { throw new MarError({error:'Server connection failed.'},0); }
     let data={}; try{data=await response.json();}catch{}
@@ -58,11 +61,11 @@
     openModal(t('authTitle'),`<div class="modal-tabs"><button type="button" class="${loginMode?'active':''}" data-auth-mode="login">${t('login')}</button><button type="button" class="${!loginMode?'active':''}" data-auth-mode="register">${t('register')}</button></div><form class="mar-form" id="auth-form">${authFields}<div id="auth-error" class="full" aria-live="polite"></div><button class="modal-primary full" type="submit">${t('continue')}</button></form><p class="meta-note">${loginMode?t('needAccount'):t('haveAccount')}</p>`);
     $$('[data-auth-mode]',modal).forEach(button=>button.addEventListener('click',()=>openAuth(button.dataset.authMode)));
     $('#auth-form').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget;const submit=$('button[type=submit]',f);submit.disabled=true;$('#auth-error').textContent='';
-      try { const data=await api(loginMode?'/api/auth/guest-login':'/api/auth/register',{method:'POST',body:loginMode?{email:f.elements.email.value,password:f.elements.password.value}:{full_name:f.elements.full_name.value,email:f.elements.email.value,phone:f.elements.phone.value,password:f.elements.password.value}}); state.user=data.user;state.csrf=data.csrf;modal.close();renderNavUser();toast(loginMode?(state.lang==='kz'?'Қош келдіңіз!':'Welcome back!'):(state.lang==='kz'?'Аккаунт құрылды.':'Account created.'));if(state.pendingRoom){const room=state.pendingRoom;state.pendingRoom=null;openBooking(room);} else if(state.pendingTab){const tab=state.pendingTab;state.pendingTab=null;switchTab(tab);} else if(state.activeTab==='bookings')showBookings(); }
+      try { const data=await api(loginMode?'/api/auth/guest-login':'/api/auth/register',{method:'POST',body:loginMode?{email:f.elements.email.value,password:f.elements.password.value}:{full_name:f.elements.full_name.value,email:f.elements.email.value,phone:f.elements.phone.value,password:f.elements.password.value}}); state.user=data.user;setCsrfToken(data.csrf);modal.close();renderNavUser();toast(loginMode?(state.lang==='kz'?'Қош келдіңіз!':'Welcome back!'):(state.lang==='kz'?'Аккаунт құрылды.':'Account created.'));if(state.pendingRoom){const room=state.pendingRoom;state.pendingRoom=null;openBooking(room);} else if(state.pendingTab){const tab=state.pendingTab;state.pendingTab=null;switchTab(tab);} else if(state.activeTab==='bookings')showBookings(); }
       catch(err){$('#auth-error').innerHTML=`<div class="form-error">${esc(err.message)}</div>`;submit.disabled=false;}
     });
   }
-  async function logout(){try{await api('/api/auth/logout',{method:'POST',body:{}});}catch{}state.user=null;state.csrf=null;renderNavUser();setActiveTab('rooms');toast(state.lang==='kz'?'Жүйеден шықтыңыз.':'You are signed out.');}
+  async function logout(){try{await api('/api/auth/logout',{method:'POST',body:{}});}catch{}state.user=null;setCsrfToken(null);renderNavUser();setActiveTab('rooms');toast(state.lang==='kz'?'Жүйеден шықтыңыз.':'You are signed out.');}
   function imgForType(type){const lower=String(type||'').toLowerCase();if(lower.includes('president'))return '/static/marisol/room-president.svg';if(lower.includes('suite'))return '/static/marisol/room-suite.svg';if(lower.includes('deluxe'))return '/static/marisol/room-deluxe.svg';return '/static/marisol/room-standard.svg';}
   function roomName(type){const lower=String(type||'').toLowerCase();if(lower.includes('president'))return t('roomPresident');if(lower.includes('suite'))return t('roomSuite');if(lower.includes('deluxe'))return t('roomDeluxe');return t('roomStandard');}
   function amenities(type){const lower=String(type||'').toLowerCase();const items=[t('wifi')];if(lower.includes('deluxe')||lower.includes('suite')||lower.includes('president'))items.push(t('oceanView'),t('balcony'));if(lower.includes('suite')||lower.includes('president'))items.push(t('pool'),t('king'));if(lower.includes('president'))items.push(t('spa'));return items;}
@@ -122,7 +125,7 @@
     }catch(err){box.innerHTML=`<div class="loading-card">${esc(err.message)}</div>`;}
   }
   function setDates(){const today=new Date();state.ci=toISO(addDays(today,1));state.co=toISO(addDays(today,3));$('#mar-ci').value=state.ci;$('#mar-co').value=state.co;$('#mar-ci').min=toISO(today);$('#mar-co').min=toISO(addDays(today,1));$('#mar-ci').addEventListener('change',()=>{const min=toISO(addDays(new Date(`${$('#mar-ci').value}T00:00:00`),1));$('#mar-co').min=min;if($('#mar-co').value<min)$('#mar-co').value=min;});}
-  async function init(){setStyle(state.style);setDates();setLanguage(state.lang);renderNavUser();try{const data=await api('/api/auth/me');state.user=data.user;state.csrf=data.csrf||null;renderNavUser();}catch{}}
+  async function init(){setStyle(state.style);setDates();setLanguage(state.lang);renderNavUser();try{const data=await api('/api/auth/me');state.user=data.user;setCsrfToken(data.csrf);renderNavUser();}catch{}}
   $('#footer-book').addEventListener('click',e=>{e.preventDefault();setActiveTab('rooms');openSearchPanel();window.scrollTo({top:0,behavior:'smooth'});});
   init();
 })();
