@@ -24,10 +24,11 @@ DEMO_PASSWORDS = {
 }
 GUEST_PASSWORD = _fresh("Guest-")
 CHANGED_PASSWORD = _fresh("Changed-")
-NEW_FRONTDESK_PASSWORD = _fresh("New-frontdesk-")
+NEW_FRONTDESK_PASSWORD = _fresh("NewFrontdesk-2026-")
 
 GUEST_ALT_PASSWORD = _fresh("Guest-alt-")
 GUEST_RESET_PASSWORD = _fresh("Guest-reset-")
 GUEST_RESET_NEW_PASSWORD = _fresh("Guest-reset-new-")
 PRODUCTION_FRONTDESK_PASSWORD = _fresh("Prod-frontdesk-")
 PRODUCTION_MANAGER_PASSWORD = _fresh("Prod-manager-")
+
