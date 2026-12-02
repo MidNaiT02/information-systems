@@ -7,11 +7,11 @@
 
 ## Team members and contributions
 
-| Student ID | Student name | GitHub username | My contribution |
+| Student ID | GitHub username | My contribution |
 |---|---|---|---|
-| 24B032188 | Abilkaiyr | [MidNaiT02](https://github.com/MidNaiT02) | Project concept and requirements; original booking-system scope; four-style and language requirements; music/playlist assets; integration priorities and project direction. |
-| 24B030184 | Arnur | [Levi23e](https://github.com/Levi23e) | Individual contribution details were not included in the supplied development notes. Add the modules/features this member personally implemented, with links to their commits. |
-| 25B032104 | Alibek | [Al1sh1](https://github.com/Al1sh1) | Individual contribution details were not included in the supplied development notes. Add the modules/features this member personally implemented, with links to their commits. |
+| 24B032188 | [MidNaiT02](https://github.com/MidNaiT02) | Project concept and requirements; original booking-system scope; four-style and language requirements; music/playlist assets; integration priorities and project direction. |
+| 24B030184 | [Levi23e](https://github.com/Levi23e) | Individual contribution details were not included in the supplied development notes. Add the modules/features this member personally implemented, with links to their commits. |
+| 25B032104 | [Al1sh1](https://github.com/Al1sh1) | Individual contribution details were not included in the supplied development notes. Add the modules/features this member personally implemented, with links to their commits. |
 
 The contribution statements above distinguish documented project-owner work from work that still needs member-level confirmation. Do not attribute Claude/ChatGPT-generated work to a student unless that student personally implemented, reviewed, or integrated it. Each student must commit and push using their own GitHub account; do not share accounts or create commits under another student's identity.
 
