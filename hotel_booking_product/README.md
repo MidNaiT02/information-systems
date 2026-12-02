@@ -7,11 +7,11 @@
 
 ## Team members and contributions
 
-| Student ID | GitHub username | My contribution |
-|---|---|---|---|
-| 24B032188 | [MidNaiT02](https://github.com/MidNaiT02) | Project concept and requirements; original booking-system scope; four-style and language requirements; music/playlist assets; integration priorities and project direction. |
-| 24B030184 | [Levi23e](https://github.com/Levi23e) | Individual contribution details were not included in the supplied development notes. Add the modules/features this member personally implemented, with links to their commits. |
-| 25B032104 | [Al1sh1](https://github.com/Al1sh1) | Individual contribution details were not included in the supplied development notes. Add the modules/features this member personally implemented, with links to their commits. |
+| Student ID | GitHub username | Contribution |
+|---|---|---|
+| 25B032104 | Levi23e | Frontend contributor: live available-rooms counter and per-category counts in `showResults()`; room-type filter (`state.roomTypeFilter`) for All / Standard / Deluxe / Suite / President; automatic filter reset in `doSearch()`; post-booking count recalculation; CSS for `.availability-summary` and `.room-filter`; KZ/RU/EN i18n UI updates; business analysis and RBAC security verification. |
+| 24B030184 | Al1sh1 | Database security and optimization: reviewed database structure, access control and protection tests; added composite index on `reservations(status, check_in, check_out)` in `database_optimization/optimization.sql`; used `ANALYZE` and `EXPLAIN QUERY PLAN` to compare query plans; verified overlap triggers `no_double_booking_insert` and `no_double_booking_update` in `backend/schema.sql`; concurrency test for 10 simultaneous booking attempts. |
+| `<STUDENT_ID>` | MidNaiT02 | Project integration lead: repository setup, backend/server integration, schema and booking workflow integration, security/RBAC integration, documentation, seed/demo setup, and final integration. Confirm exact scope against this member’s commits and individual report before submission. |
 
 The contribution statements above distinguish documented project-owner work from work that still needs member-level confirmation. Do not attribute Claude/ChatGPT-generated work to a student unless that student personally implemented, reviewed, or integrated it. Each student must commit and push using their own GitHub account; do not share accounts or create commits under another student's identity.
 
@@ -232,6 +232,9 @@ current documentation/package update.
 - Each student must commit and push from their own GitHub account so individual contributions are
   accurately represented.
 
+## Repository structure and the `src/` launcher
+
+-This repository keeps the required `src/` folder as a **compatibility launcher**, not as the main application folder. The launcher points to the real entry point so that the project can still be started from the expected `src/` location, while the real application code stays separated into backend, frontend, tests, seed data, and documentation.
 ## AI usage
 
 See [AI_USAGE.md](AI_USAGE.md) for the tools used, their scope, and how their output was checked.
