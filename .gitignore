@@ -11,3 +11,8 @@ hotel_booking_product/music_archives/
 /hotel_booking_product/data/*.db
 /hotel_booking_product/data/*.db-*
 /hotel_booking_product/data/*backup*
+
+# Never commit secrets
+passwords.txt
+*.env
+secrets*
