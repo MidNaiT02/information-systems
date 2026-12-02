@@ -66,7 +66,7 @@
   async function api(path, { method = 'GET', body } = {}) {
     const headers = {};
     if (body !== undefined) headers['Content-Type'] = 'application/json';
-    if (method === 'POST' && state.csrf) headers['X-CSRF-Token'] = state.csrf;
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(String(method).toUpperCase()) && state.csrf) headers['X-CSRF-Token'] = state.csrf;
     let res;
     try {
       res = await fetch(path, { method, headers, credentials: 'same-origin', body: body !== undefined ? JSON.stringify(body) : undefined });
@@ -1438,7 +1438,7 @@
     }
     $('#pass-form').addEventListener('submit', e => { e.preventDefault(); find($('#pass-code').value); });
     $('#scan-cam').addEventListener('click', async () => {
-      if (typeof Html5Qrcode === 'undefined') { toast('QR scanner library did not load. Check your internet connection, then refresh.', 'error'); return; }
+      if (typeof Html5Qrcode === 'undefined') { toast('QR scanner library did not load. You can still enter the pass code manually.', 'error'); return; }
       const reader = $('#scan-reader'); reader.hidden = false;
       try {
         scanner = new Html5Qrcode('scan-reader');

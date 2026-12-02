@@ -1,6 +1,5 @@
 """Hotel Booking System: JSON API + static frontend (WSGI, standard library only)."""
 import json
-import hmac
 from urllib.parse import urlparse
 import mimetypes
 import csv
@@ -34,12 +33,14 @@ LOGIN_LIMIT, LOGIN_WINDOW = 5, 300          # 5 wrong passwords, then 5 minutes 
 _failed = {}                                 # (scope, normalized email, client IP) -> timestamps
 TRUSTED_PROXIES = {x.strip() for x in os.environ.get("TRUSTED_PROXIES", "").split(",") if x.strip()}
 
+MUTATING_METHODS = frozenset(("POST", "PUT", "PATCH", "DELETE"))
+
 SECURITY_HEADERS = [
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),
     ("X-Frame-Options", "DENY"),
     ("Content-Security-Policy",
-     "default-src 'self'; img-src 'self' data:; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self' https://cdnjs.cloudflare.com https://open.spotify.com; frame-src https://open.spotify.com; "
+     "default-src 'self'; img-src 'self' data:; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self' https://cdnjs.cloudflare.com; frame-src https://open.spotify.com; "
      "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
 ]
 
@@ -1118,7 +1119,7 @@ def app(environ, start_response):
     body, user = {}, None
     request_id = str(environ.get("HTTP_X_REQUEST_ID") or secrets.token_hex(12))
     try:
-        if method == "POST":
+        if method in MUTATING_METHODS:
             if "application/json" not in environ.get("CONTENT_TYPE", ""):
                 raise db.BookingError("Send the data as JSON.", 415, "bad_content_type")
             try:
@@ -1145,8 +1146,6 @@ def app(environ, start_response):
             user = security.get_guest_session(conn, guest_token)
         if access == "user" and user is None:
             raise db.BookingError("Sign in to view your account.", 401, "login_required")
-        if access == "user" and method == "POST" and not hmac.compare_digest(str(environ.get("HTTP_X_CSRF_TOKEN") or ""), str(user.get("csrf") or "")):
-            raise db.BookingError("Security check failed. Reload the page and try again.", 403, "bad_csrf")
         if access == "guest" and (user is None or user.get("role") != "Guest"):
             raise db.BookingError("Sign in with your guest account to continue.", 401, "login_required")
         if access in ("staff", "manager", "admin"):
@@ -1156,16 +1155,22 @@ def app(environ, start_response):
                 raise db.BookingError("Only the Manager role can open this.", 403, "forbidden")
             if access == "admin" and user["role"] != "Admin":
                 raise db.BookingError("Administrator access is required.", 403, "forbidden")
-            if method == "POST" and not hmac.compare_digest(str(environ.get("HTTP_X_CSRF_TOKEN") or ""), str(user["csrf"] or "")):
+        if method in MUTATING_METHODS:
+            # All authenticated state-changing requests require the current session CSRF token.
+            if user is not None and not security.validate_csrf(
+                    user.get("csrf"), environ.get("HTTP_X_CSRF_TOKEN")):
                 raise db.BookingError("Security check failed. Reload the page and try again.", 403, "bad_csrf")
-        if access == "guest" and method == "POST" and not hmac.compare_digest(str(environ.get("HTTP_X_CSRF_TOKEN") or ""), str(user.get("csrf") or "")):
-            raise db.BookingError("Security check failed. Reload the page and try again.", 403, "bad_csrf")
-        origin = environ.get("HTTP_ORIGIN")
-        if method in ("POST", "PUT", "PATCH", "DELETE") and origin:
-            expected_host = str(environ.get("HTTP_HOST") or "").lower()
-            parsed_origin = urlparse(origin)
-            if not expected_host or parsed_origin.netloc.lower() != expected_host or parsed_origin.scheme not in ("http", "https"):
+
+            # Pre-session login/registration endpoints are protected by browser origin metadata.
+            fetch_site = str(environ.get("HTTP_SEC_FETCH_SITE") or "").lower()
+            if fetch_site == "cross-site":
                 raise db.BookingError("Cross-origin request rejected.", 403, "bad_origin")
+            origin = environ.get("HTTP_ORIGIN")
+            if origin:
+                expected_host = str(environ.get("HTTP_HOST") or "").lower()
+                parsed_origin = urlparse(origin)
+                if not expected_host or parsed_origin.netloc.lower() != expected_host or parsed_origin.scheme not in ("http", "https"):
+                    raise db.BookingError("Cross-origin request rejected.", 403, "bad_origin")
 
         ctx = Ctx(conn, method, path, parse_qs(environ.get("QUERY_STRING", "")), body, user, params)
         ctx.remote_ip = _request_ip(environ)

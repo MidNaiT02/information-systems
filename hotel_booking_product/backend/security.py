@@ -10,6 +10,13 @@ SESSION_HOURS = 8
 _FMT = "%Y-%m-%d %H:%M:%S"
 
 
+def validate_csrf(expected_token, supplied_token):
+    """Constant-time validation for session-bound CSRF tokens."""
+    expected = str(expected_token or "")
+    supplied = str(supplied_token or "")
+    return bool(expected and supplied) and hmac.compare_digest(expected, supplied)
+
+
 def _now_utc():
     return datetime.now(timezone.utc)
 

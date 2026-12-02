@@ -424,62 +424,21 @@
     selectTrack(index, true);
   }
 
-  function spotifyApi() {
-    if (state.spotifyPromise) return state.spotifyPromise;
-    state.spotifyPromise = new Promise((resolve, reject) => {
-      let settled = false;
-      const timeout = window.setTimeout(() => {
-        if (!settled) { settled = true; reject(new Error('Spotify Embed API timed out.')); }
-      }, 15000);
-      const oldCallback = window.onSpotifyIframeApiReady;
-      window.onSpotifyIframeApiReady = api => {
-        if (typeof oldCallback === 'function') {
-          try { oldCallback(api); } catch (_error) { /* another embed may own the callback */ }
-        }
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(timeout);
-        resolve(api);
-      };
-      let script = document.querySelector('script[data-hotel-spotify-api]');
-      if (!script) {
-        script = document.createElement('script');
-        script.src = 'https://open.spotify.com/embed/iframe-api/v1';
-        script.async = true;
-        script.dataset.hotelSpotifyApi = 'true';
-        script.onerror = () => {
-          if (!settled) { settled = true; window.clearTimeout(timeout); reject(new Error('Spotify Embed API failed to load.')); }
-        };
-        document.body.appendChild(script);
-      }
-    });
-    return state.spotifyPromise;
-  }
-
   async function createSpotifyEmbed() {
-    if (state.spotifyController) {
-      state.spotifyController.loadEntity(`spotify:playlist:${config.spotifyId}`);
-      return;
-    }
-    $('#hm-spotify-embed').innerHTML = '';
-    try {
-      const api = await spotifyApi();
-      api.createController($('#hm-spotify-embed'), {
-        width: '100%', height: 352, uri: `spotify:playlist:${config.spotifyId}`
-      }, controller => {
-        state.spotifyController = controller;
-        controller.addListener('ready', () => { state.spotifyReady = true; });
-        controller.addListener('playback_started', () => {
-          // Spotify mode only reports status. Do not drive any visualizer from Spotify events.
-          if (state.source === 'spotify') setStatus('Spotify · ' + t('playing'));
-        });
-        controller.addListener('playback_update', event => {
-          if (state.source === 'spotify') setStatus(event.data && event.data.isPaused ? 'Spotify · ' + t('paused') : 'Spotify · ' + t('playing'));
-        });
-      });
-    } catch (error) {
-      $('#hm-spotify-embed').innerHTML = `<p class="hm-empty">${escapeHTML(error.message || 'Spotify could not be loaded.')}</p>`;
-    }
+    const host = $('#hm-spotify-embed');
+    if (!host) return;
+    host.innerHTML = '';
+    const frame = document.createElement('iframe');
+    frame.title = 'Spotify playlist player';
+    frame.src = `https://open.spotify.com/embed/playlist/${encodeURIComponent(config.spotifyId)}?utm_source=generator`;
+    frame.width = '100%';
+    frame.height = '352';
+    frame.style.border = '0';
+    frame.allow = 'autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture';
+    frame.loading = 'lazy';
+    frame.referrerPolicy = 'strict-origin-when-cross-origin';
+    host.appendChild(frame);
+    setStatus('Spotify · embedded player');
   }
 
   async function switchSource(source) {
@@ -498,9 +457,6 @@
       stopVisualizer();
       await createSpotifyEmbed();
     } else {
-      if (state.spotifyController) {
-        try { state.spotifyController.pause(); } catch (_error) { /* embed may still be initializing */ }
-      }
       state.source = 'local';
       root.dataset.source = 'local';
       $('#hm-tab-local').classList.add('is-active');

@@ -32,7 +32,7 @@ def call(method, path, body=None, cookie=None, csrf=None, content_type="applicat
     raw = json.dumps(body).encode() if body is not None else b""
     path_only, _, qs = path.partition("?")
     env = {"REQUEST_METHOD": method, "PATH_INFO": path_only, "QUERY_STRING": qs,
-           "CONTENT_TYPE": content_type if method == "POST" else "", "CONTENT_LENGTH": str(len(raw)),
+           "CONTENT_TYPE": content_type if method in ("POST", "PUT", "PATCH", "DELETE") else "", "CONTENT_LENGTH": str(len(raw)),
            "wsgi.input": io.BytesIO(raw)}
     if cookie:
         env["HTTP_COOKIE"] = f"{cookie_name}={cookie}"
@@ -426,7 +426,8 @@ class SecurityTests(Base):
         # the logout handler reads the cookie header, so send it in the same way the browser does
         raw = b"{}"
         env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/api/auth/logout", "QUERY_STRING": "", "CONTENT_TYPE": "application/json",
-               "CONTENT_LENGTH": "2", "wsgi.input": io.BytesIO(raw), "HTTP_COOKIE": f"session={env_cookie}"}
+               "CONTENT_LENGTH": "2", "wsgi.input": io.BytesIO(raw), "HTTP_COOKIE": f"session={env_cookie}",
+               "HTTP_X_CSRF_TOKEN": csrf}
         server.app(env, lambda s, h: None)
         self.assertEqual(call("GET", "/api/manager/dashboard", cookie=cookie)[0], 401)
 
@@ -437,6 +438,30 @@ class SecurityTests(Base):
         self.assertEqual(call("POST", url, {}, cookie=cookie)[0], 403)
         self.assertEqual(call("POST", url, {}, cookie=cookie, csrf="wrong")[0], 403)
         self.assertEqual(call("POST", url, {}, cookie=cookie, csrf=csrf)[0], 200)
+
+    def test_csrf_is_mandatory_for_every_mutating_http_method(self):
+        cookie, csrf = self.login("manager")
+        original_routes = server.ROUTES[:]
+        try:
+            # The current public API uses POST, but middleware must also protect
+            # future PUT/PATCH/DELETE routes without requiring per-handler checks.
+            for method in ("PUT", "PATCH", "DELETE"):
+                server.ROUTES.append((method, re.compile(r"^/api/auth/account$"),
+                                      server.api_update_account, "user"))
+                body = {"full_name": "Protected Update", "phone": "+77001234567"}
+                self.assertEqual(call(method, "/api/auth/account", body, cookie=cookie)[0], 403)
+                self.assertEqual(call(method, "/api/auth/account", body, cookie=cookie, csrf="wrong")[0], 403)
+                status, _, _ = call(method, "/api/auth/account", body, cookie=cookie, csrf=csrf)
+                self.assertEqual(status, 200)
+                server.ROUTES.pop()
+        finally:
+            server.ROUTES[:] = original_routes
+
+    def test_csrf_validator_rejects_missing_and_wrong_tokens(self):
+        self.assertFalse(security.validate_csrf("expected", None))
+        self.assertFalse(security.validate_csrf("expected", "wrong"))
+        self.assertFalse(security.validate_csrf("", "supplied"))
+        self.assertTrue(security.validate_csrf("expected", "expected"))
 
     def test_passwords_are_stored_as_hashes(self):
         rows = self.conn.execute("SELECT salt, password_hash FROM staff").fetchall()
@@ -466,13 +491,24 @@ class SecurityTests(Base):
         self.assertIn("default-src 'self'", h["Content-Security-Policy"])
         self.assertIn("https://fonts.googleapis.com", h["Content-Security-Policy"])
         self.assertIn("https://fonts.gstatic.com", h["Content-Security-Policy"])
+        self.assertIn("script-src 'self' https://cdnjs.cloudflare.com", h["Content-Security-Policy"])
+        self.assertNotIn("open.spotify.com", h["Content-Security-Policy"].split("script-src", 1)[1].split(";", 1)[0])
+        self.assertIn("frame-src https://open.spotify.com", h["Content-Security-Policy"])
         self.assertEqual(h["X-Content-Type-Options"], "nosniff")
+        with patch.dict(os.environ, {"APP_ENV": "production"}):
+            _, _, production_headers = call("GET", "/")
+        self.assertEqual(dict(production_headers).get("Strict-Transport-Security"),
+                         "max-age=31536000; includeSubDomains")
         self.assertEqual(call("GET", "/static/app.js")[0], 200)
         gta_status, gta_body, _ = call("GET", "/gta-vi")
         self.assertEqual(gta_status, 200)
         self.assertIn(b"data-fixed-theme=\"gta\"", gta_body)
         self.assertIn(b"THE MARISOL", gta_body)
         self.assertIn(b"/static/app.js", gta_body)
+        for theme in ("/", "/gta-vi", "/official", "/daltonism"):
+            page_status, page_body, _ = call("GET", theme)
+            self.assertEqual(page_status, 200)
+            self.assertIn(b'integrity="sha512-r6rDA7W6ZeQhvl8S7yRVQUKVHdexq+GAlNkNNqVC7YyIV+NwqCTJe2hDWCiffTyRNOeGEzRRJ9ifvRm/HCzGYg=="', page_body)
         self.assertIn(b"/static/assistant.js", gta_body)
         self.assertIn(b"/static/i18n.js", gta_body)
         self.assertEqual(call("GET", "/static/gta-vi.css")[0], 200)

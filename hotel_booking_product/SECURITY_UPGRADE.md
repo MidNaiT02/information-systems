@@ -39,8 +39,9 @@ Set `APP_ENV=production`, `COOKIE_SECURE=1`, unique `FRONTDESK_PASSWORD` and `MA
 
 ## Changes included
 
-- Constant-time CSRF token comparison and same-origin checks when an Origin header is present.
-- Secure cookies and HSTS in production; production startup requires `COOKIE_SECURE=1`.
+- Central CSRF middleware validates the session-bound `X-CSRF-Token` in constant time on every authenticated `POST`, `PUT`, `PATCH`, and `DELETE`; cross-site Fetch Metadata and mismatched Origin headers are rejected. Login/registration are pre-session endpoints and are protected by JSON-only requests plus origin metadata.
+- Secure cookies and HSTS in production; production startup requires `COOKIE_SECURE=1`. HSTS is emitted on API and static responses only in production.
+- CSP no longer permits Spotify as a script source. Spotify is embedded as a cross-origin iframe; the QR scanner library remains on cdnjs with a pinned SHA-512 Subresource Integrity hash and anonymous CORS.
 - Login throttling keyed by normalized account and client IP, with a persistent SQLite store in production and cleanup of expired in-memory entries in development.
 - Generic registration-conflict responses to reduce account enumeration.
 - Maintenance-date enforcement during booking, modification and check-in; ticket creation rejects overlap with confirmed stays and no longer resets room status to Available.
