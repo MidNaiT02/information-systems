@@ -231,6 +231,23 @@ current documentation/package update.
   credential that was ever committed in the repository's history.
 - Each student must commit and push from their own GitHub account so individual contributions are
   accurately represented.
+- The demo credentials that previously appeared in this repository are treated as compromised. They have been removed from the current tree and replaced with placeholders. Git history still contains the old values; they are demo-only strings and must never be reused. For any real deployment, rotate all credentials and, if the repository were ever to hold real secrets, rewrite history with git filter-repo.
+- ## Security notes
+
+- **Demo credentials are not secrets.** Accounts documented in
+  `DEMO_CLIENT_ACCOUNTS.md` are for local demonstration only. Their passwords
+  are supplied through `.env`, which is git-ignored. Any credentials that were
+  ever committed publicly must be treated as compromised and rotated before
+  non-local use.
+- **Production mode.** Set `APP_ENV=production`, `COOKIE_SECURE=1`, and provide
+  strong `FRONTDESK_PASSWORD` / `MANAGER_PASSWORD` values (≥12 characters).
+  Run `python tools/create_admin.py` to create the first admin interactively.
+- **No secrets in the tree.** `.env`, `passwords.txt`, database files, and key
+  material are excluded by `.gitignore`. `.env.example` contains placeholders
+  only.
+- **Secret management.** For real deployments, inject secrets via the platform
+  (environment variables, a vault, or a managed secret store) rather than a
+  checked-in file.
 
 ## Repository structure and the `src/` launcher
 
