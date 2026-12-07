@@ -82,3 +82,13 @@ This archive contains the current hotel-booking implementation. Earlier versions
 - Added `py tools/create_admin.py` for secure first-admin creation or promotion of an existing staff account.
 - Added `ADMIN_SYSLOG.md` with setup, coverage, safety, and privacy notes.
 - Validation: `python -m unittest discover -s tests -v` — 159 tests passed.
+
+## Administrator CRUD completion
+
+- Admin Users now supports Create, Read, Update and Delete (soft deactivation) for staff and registered guest accounts.
+- Admins can create FrontDesk, Manager, Admin and Guest accounts with validated initial passwords; password material is PBKDF2-hashed and never returned by the directory API.
+- Admins can edit account name, email and phone. Email changes invalidate existing sessions; staff role changes also invalidate staff sessions.
+- Delete deactivates the account and revokes active sessions instead of physically deleting records. Reservation, payment, review and audit history is preserved. Inactive accounts can be reactivated.
+- Email uniqueness is enforced across staff and guest accounts. Last-active-admin and self-deletion/self-role-change protections remain enforced server-side.
+- Admin CRUD actions are covered by regression tests and are restricted to the Admin access class with the existing CSRF middleware.
+- Validation after this change: 211 Python unit tests passed; `backend/server.py` compiled; `frontend/app.js` passed `node --check`.

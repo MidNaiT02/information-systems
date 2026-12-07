@@ -24,13 +24,21 @@ Then start the app normally with `py run.py`, open the Staff sign-in page, and s
 
 ## Admin Users
 
-The Admin Users page lists registered guest accounts and staff accounts. It supports search by name/email/phone, role and status filters, pagination, activation/deactivation, staff-role changes (`FrontDesk`, `Manager`, `Admin`), and administrator-initiated password resets.
+The Admin Users page provides full account CRUD for staff and registered guests:
+
+- **Create:** create a staff account (`FrontDesk`, `Manager`, or `Admin`) or a guest login account. Initial passwords are validated and stored only as PBKDF2 hashes.
+- **Read:** search by name/email/phone, filter by role and status, and paginate the directory.
+- **Update:** edit name, email, and phone; change staff roles; and reset another user's password.
+- **Delete:** deactivate an account (soft delete) and revoke its active sessions. The account row and all booking/payment/audit history remain intact. Inactive accounts can be reactivated.
 
 Safety controls:
 
 - Users cannot change their own role, deactivate their own account, or use the admin password-reset function on their own account. They should use **Account → Change password** for their own password.
 - The last active administrator cannot be demoted or deactivated.
-- Deactivating an account revokes its active sessions.
+- Deactivating/deleting an account revokes its active sessions. Changing a staff role also revokes that staff member's sessions; changing a login email revokes sessions so the new identity must authenticate again.
+- The last active administrator cannot be demoted, deactivated, or deleted; an administrator cannot change their own role or delete their own account.
+- Email addresses are unique across staff and guest accounts. Profile fields are validated server-side.
+- Deletion is deliberately a soft delete: reservation, payment, review, and audit history is never cascade-deleted by Admin Users.
 - Passwords, password hashes, salts, session tokens, and CSRF tokens are never returned by the directory API.
 - Guest accounts remain `Guest`; the role selector applies to staff accounts only.
 

@@ -781,6 +781,140 @@ def _active_admin_count(conn):
     return int(conn.execute("SELECT COUNT(*) FROM staff WHERE is_admin=1 AND is_active=1").fetchone()[0])
 
 
+def _admin_validate_profile(name, email, phone):
+    name = str(name or "").strip()
+    email = str(email or "").strip().lower()
+    phone = str(phone or "").strip()
+    if not 2 <= len(name) <= 100:
+        raise db.BookingError("Name must contain 2–100 characters.", 400, "bad_name")
+    if len(email) > 100 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        raise db.BookingError("Enter a valid email address.", 400, "bad_email")
+    if len(phone) > 20:
+        raise db.BookingError("Phone number must be at most 20 characters.", 400, "bad_phone")
+    return name, email, phone
+
+
+def _admin_email_available(conn, email, kind, uid=None):
+    staff = conn.execute("SELECT staff_id FROM staff WHERE lower(email)=lower(?)", (email,)).fetchone()
+    guest = conn.execute("SELECT guest_id FROM guests WHERE lower(email)=lower(?)", (email,)).fetchone()
+    if staff and not (kind == "staff" and uid is not None and int(staff["staff_id"]) == int(uid)):
+        return False
+    if guest and not (kind == "guest" and uid is not None and int(guest["guest_id"]) == int(uid)):
+        return False
+    return True
+
+
+def api_admin_user_create(c):
+    """Create a staff or guest account; credentials are hashed before storage."""
+    kind = str(c.body.get("user_type", "staff")).strip().lower()
+    if kind not in ("staff", "guest"):
+        raise db.BookingError("Choose staff or guest account type.", 400, "bad_user_type")
+    name, email, phone = _admin_validate_profile(c.body.get("name"), c.body.get("email"), c.body.get("phone", ""))
+    password = str(c.body.get("password", ""))
+    problem = security.password_problem(password, email)
+    if problem:
+        raise db.BookingError(problem, 400, "weak_password")
+    if not _admin_email_available(c.conn, email, kind):
+        raise db.BookingError("An account with this email already exists.", 409, "email_exists")
+    salt, digest = security.hash_password(password)
+    if kind == "staff":
+        role = str(c.body.get("role", "FrontDesk")).strip()
+        if role not in ("FrontDesk", "Manager", "Admin"):
+            raise db.BookingError("Choose FrontDesk, Manager or Admin.", 400, "bad_role")
+        is_admin = 1 if role == "Admin" else 0
+        stored_role = "Manager" if is_admin else role
+        if is_admin:
+            c.conn.execute("BEGIN IMMEDIATE")
+            try:
+                c.conn.execute("UPDATE app_context SET allow_admin_change=1 WHERE id=1")
+                uid = c.conn.execute(
+                    "INSERT INTO staff(full_name,role,email,phone,salt,password_hash,is_admin,is_active,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (name, stored_role, email, phone, salt, digest, is_admin, 1,
+                     datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"))
+                ).lastrowid
+                c.conn.execute("UPDATE app_context SET allow_admin_change=0 WHERE id=1")
+                c.conn.execute("COMMIT")
+            except Exception:
+                if c.conn.in_transaction:
+                    c.conn.execute("ROLLBACK")
+                raise
+        else:
+            uid = c.conn.execute(
+                "INSERT INTO staff(full_name,role,email,phone,salt,password_hash,is_admin,is_active,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (name, stored_role, email, phone, salt, digest, is_admin, 1,
+                 datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"))
+            ).lastrowid
+    else:
+        guest_id = c.conn.execute("INSERT INTO guests(full_name,phone,email) VALUES (?,?,?)", (name, phone, email)).lastrowid
+        c.conn.execute("INSERT INTO guest_accounts(guest_id,salt,password_hash,is_active) VALUES (?,?,?,1)",
+                       (guest_id, salt, digest))
+        uid = guest_id
+    db.audit(c.conn, c.user["email"], "admin.user_created", f"{kind} account {uid}; role={c.body.get('role', 'Guest' if kind == 'guest' else 'FrontDesk')}")
+    return 201, {"ok": True, "user_type": kind, "user_id": uid}
+
+
+def api_admin_user_profile(c):
+    """Update editable identity/contact fields without touching booking history."""
+    kind, raw_id = c.params
+    try:
+        uid = int(raw_id)
+    except ValueError:
+        raise db.BookingError("Invalid account identifier.", 400, "bad_user_id")
+    name, email, phone = _admin_validate_profile(c.body.get("name"), c.body.get("email"), c.body.get("phone", ""))
+    if not _admin_email_available(c.conn, email, kind, uid):
+        raise db.BookingError("An account with this email already exists.", 409, "email_exists")
+    if kind == "staff":
+        target = c.conn.execute("SELECT staff_id,email FROM staff WHERE staff_id=?", (uid,)).fetchone()
+        if not target:
+            raise db.BookingError("Staff account not found.", 404, "not_found")
+        c.conn.execute("UPDATE staff SET full_name=?,email=?,phone=? WHERE staff_id=?", (name,email,phone,uid))
+        # An email change alters the login identity, so require fresh authentication.
+        if target["email"].lower() != email.lower():
+            c.conn.execute("DELETE FROM sessions WHERE staff_id=?", (uid,))
+    elif kind == "guest":
+        target = c.conn.execute("SELECT guest_id,email FROM guests WHERE guest_id=?", (uid,)).fetchone()
+        if not target:
+            raise db.BookingError("Guest account not found.", 404, "not_found")
+        c.conn.execute("UPDATE guests SET full_name=?,email=?,phone=? WHERE guest_id=?", (name,email,phone,uid))
+        if target["email"].lower() != email.lower():
+            account = c.conn.execute("SELECT account_id FROM guest_accounts WHERE guest_id=?", (uid,)).fetchone()
+            if account:
+                c.conn.execute("DELETE FROM guest_sessions WHERE account_id=?", (account["account_id"],))
+    else:
+        raise db.BookingError("Unknown account type.", 400, "bad_user_type")
+    db.audit(c.conn, c.user["email"], "admin.user_updated", f"{kind} account {uid}; profile fields updated")
+    return 200, {"ok": True}
+
+
+def api_admin_user_delete(c):
+    """Soft-delete an account by deactivating it; historical records are retained."""
+    kind, raw_id = c.params
+    try:
+        uid = int(raw_id)
+    except ValueError:
+        raise db.BookingError("Invalid account identifier.", 400, "bad_user_id")
+    if kind == "staff":
+        target = c.conn.execute("SELECT staff_id,is_admin,is_active FROM staff WHERE staff_id=?", (uid,)).fetchone()
+        if not target:
+            raise db.BookingError("Staff account not found.", 404, "not_found")
+        if uid == c.user["staff_id"]:
+            raise db.BookingError("You cannot delete your own administrator account.", 400, "self_deactivation")
+        if target["is_admin"] and target["is_active"] and _active_admin_count(c.conn) <= 1:
+            raise db.BookingError("The last active administrator cannot be deleted.", 400, "last_admin")
+        c.conn.execute("UPDATE staff SET is_active=0 WHERE staff_id=?", (uid,))
+        c.conn.execute("DELETE FROM sessions WHERE staff_id=?", (uid,))
+    elif kind == "guest":
+        target = c.conn.execute("SELECT account_id FROM guest_accounts WHERE guest_id=?", (uid,)).fetchone()
+        if not target:
+            raise db.BookingError("Guest account not found.", 404, "not_found")
+        c.conn.execute("UPDATE guest_accounts SET is_active=0 WHERE guest_id=?", (uid,))
+        c.conn.execute("DELETE FROM guest_sessions WHERE account_id=?", (target["account_id"],))
+    else:
+        raise db.BookingError("Unknown account type.", 400, "bad_user_type")
+    db.audit(c.conn, c.user["email"], "admin.user_deleted", f"{kind} account {uid} soft-deactivated; history retained")
+    return 200, {"ok": True, "deleted": True, "soft_delete": True}
+
+
 def api_admin_user_status(c):
     kind, raw_id = c.params
     try:
@@ -836,6 +970,7 @@ def api_admin_user_role(c):
         else:
             c.conn.execute("UPDATE staff SET role=?, is_admin=0 WHERE staff_id=?", (role, uid))
         c.conn.execute("UPDATE app_context SET allow_admin_change=0 WHERE id=1")
+        c.conn.execute("DELETE FROM sessions WHERE staff_id=?", (uid,))
         c.conn.execute("COMMIT")
     except Exception:
         if c.conn.in_transaction:
@@ -1015,6 +1150,9 @@ ROUTES = [  # method, regex, handler, access ("public", "staff", "manager", "adm
     ("GET", r"/api/manager/room-types", api_manager_room_types, "manager"),
     ("POST", r"/api/manager/room-types/(\d+)/price", api_manager_set_price, "manager"),
     ("GET", r"/api/admin/users", api_admin_users, "admin"),
+    ("POST", r"/api/admin/users", api_admin_user_create, "admin"),
+    ("POST", r"/api/admin/users/(staff|guest)/(\d+)/profile", api_admin_user_profile, "admin"),
+    ("DELETE", r"/api/admin/users/(staff|guest)/(\d+)", api_admin_user_delete, "admin"),
     ("POST", r"/api/admin/users/(staff|guest)/(\d+)/status", api_admin_user_status, "admin"),
     ("POST", r"/api/admin/users/staff/(\d+)/role", api_admin_user_role, "admin"),
     ("POST", r"/api/admin/users/(staff|guest)/(\d+)/password", api_admin_user_password, "admin"),

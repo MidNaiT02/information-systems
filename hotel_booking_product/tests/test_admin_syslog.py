@@ -71,6 +71,62 @@ class AdminSyslogTests(Base):
         self.assertEqual((status, data["code"]), (401, "login_required"))
         self.assertEqual(self.conn.execute("SELECT is_active FROM guest_accounts WHERE guest_id=?", (guest_id,)).fetchone()[0], 0)
 
+    def test_admin_can_create_staff_and_guest_accounts(self):
+        token, csrf = self.admin_session()
+        status, data, _ = self.admin_call(token, csrf, "POST", "/api/admin/users", {
+            "user_type": "staff", "name": "New Front Desk", "email": "new.staff@example.kz",
+            "phone": "+77001112233", "role": "FrontDesk", "password": "NewStaffPass123"})
+        self.assertEqual(status, 201, data)
+        staff = self.conn.execute("SELECT role,is_admin,is_active FROM staff WHERE email=?", ("new.staff@example.kz",)).fetchone()
+        self.assertEqual((staff["role"], staff["is_admin"], staff["is_active"]), ("FrontDesk", 0, 1))
+        status, login_data, _ = call("POST", "/api/auth/login", {"email": "new.staff@example.kz", "password": "NewStaffPass123"})
+        self.assertEqual((status, login_data["user"]["role"]), (200, "FrontDesk"))
+        status, data, _ = self.admin_call(token, csrf, "POST", "/api/admin/users", {
+            "user_type": "guest", "name": "Created Guest", "email": "created.guest@example.kz",
+            "phone": "+77004445566", "password": "NewGuestPass123"})
+        self.assertEqual(status, 201, data)
+        self.assertTrue(self.conn.execute("SELECT 1 FROM guest_accounts a JOIN guests g USING(guest_id) WHERE g.email=?", ("created.guest@example.kz",)).fetchone())
+        status, data, _ = self.admin_call(token, csrf, "POST", "/api/admin/users", {
+            "user_type": "staff", "name": "New Administrator", "email": "new.admin@example.kz",
+            "phone": "+77007776655", "role": "Admin", "password": "NewAdminPass123"})
+        self.assertEqual(status, 201, data)
+        admin = self.conn.execute("SELECT role,is_admin FROM staff WHERE email=?", ("new.admin@example.kz",)).fetchone()
+        self.assertEqual((admin["role"], admin["is_admin"]), ("Manager", 1))
+
+    def test_admin_can_edit_profile_and_revoke_sessions(self):
+        token, csrf = self.admin_session()
+        staff_id = self.conn.execute("SELECT staff_id FROM staff WHERE email='frontdesk@hotel.example'").fetchone()[0]
+        staff_token, _ = self.login("frontdesk")
+        status, data, _ = self.admin_call(token, csrf, "POST", f"/api/admin/users/staff/{staff_id}/profile", {
+            "name": "Updated Front Desk", "email": "updated.frontdesk@example.kz", "phone": "+77009998877"})
+        self.assertEqual(status, 200, data)
+        row = self.conn.execute("SELECT full_name,email,phone FROM staff WHERE staff_id=?", (staff_id,)).fetchone()
+        self.assertEqual(tuple(row), ("Updated Front Desk", "updated.frontdesk@example.kz", "+77009998877"))
+        status, data, _ = call("GET", "/api/staff/reservations", cookie=staff_token)
+        self.assertEqual(status, 401)
+
+    def test_admin_delete_is_soft_and_preserves_history(self):
+        token, csrf = self.admin_session()
+        guest_token, _ = self.guest_session("soft-delete@example.kz", "Soft Delete Guest")
+        guest_id = self.conn.execute("SELECT guest_id FROM guests WHERE email=?", ("soft-delete@example.kz",)).fetchone()[0]
+        reservation_count = self.conn.execute("SELECT COUNT(*) FROM reservations WHERE guest_id=?", (guest_id,)).fetchone()[0]
+        status, data, _ = call("DELETE", f"/api/admin/users/guest/{guest_id}", cookie=token, csrf=csrf)
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["soft_delete"])
+        self.assertEqual(self.conn.execute("SELECT is_active FROM guest_accounts WHERE guest_id=?", (guest_id,)).fetchone()[0], 0)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM reservations WHERE guest_id=?", (guest_id,)).fetchone()[0], reservation_count)
+        status, data, _ = call("GET", "/api/guest/reservations", cookie=guest_token, cookie_name="guest_session")
+        self.assertEqual(status, 401)
+
+    def test_role_change_revokes_staff_sessions(self):
+        token, csrf = self.admin_session()
+        staff_id = self.conn.execute("SELECT staff_id FROM staff WHERE email='frontdesk@hotel.example'").fetchone()[0]
+        staff_token, _ = self.login("frontdesk")
+        status, data, _ = self.admin_call(token, csrf, "POST", f"/api/admin/users/staff/{staff_id}/role", {"role": "Manager"})
+        self.assertEqual(status, 200, data)
+        status, data, _ = call("GET", "/api/staff/reservations", cookie=staff_token)
+        self.assertEqual(status, 401)
+
     def test_admin_reset_password_revokes_staff_sessions(self):
         token, csrf = self.admin_session()
         frontdesk_id = self.conn.execute("SELECT staff_id FROM staff WHERE email='frontdesk@hotel.example'").fetchone()[0]

@@ -661,20 +661,62 @@
     try {
       const d = await staffCall(() => api('/api/admin/users' + (qs.toString() ? '?' + qs : '')));
       if (!d) return;
-      p.innerHTML = `<div class="admin-page-head"><div><h2>Admin Users</h2><p class="meta">Manage registered guests and staff accounts. Deactivated accounts cannot start new sessions.</p></div><span class="chip">ADMIN ONLY</span></div>
+      p.innerHTML = `<div class="admin-page-head"><div><h2>Admin Users</h2><p class="meta">Create, view, edit, deactivate and restore accounts. Delete is a safe deactivation: booking, payment and audit history is retained.</p></div><span class="chip">ADMIN ONLY</span></div>
+        <section class="panel admin-create-panel"><h3>Create account</h3><form id="admin-create-user" class="toolbar admin-filter">
+          <label class="field"><span>Account type</span><select name="user_type" id="admin-create-type"><option value="staff">Staff</option><option value="guest">Guest</option></select></label>
+          <label class="field"><span>Full name</span><input name="name" required minlength="2" maxlength="100"></label>
+          <label class="field"><span>Email</span><input name="email" type="email" required maxlength="100"></label>
+          <label class="field"><span>Phone</span><input name="phone" maxlength="20"></label>
+          <label class="field" id="admin-create-role-wrap"><span>Role</span><select name="role"><option>FrontDesk</option><option>Manager</option><option>Admin</option></select></label>
+          <label class="field"><span>Initial password</span><input name="password" type="password" required minlength="10" autocomplete="new-password"></label>
+          <button class="btn" type="submit">Create account</button></form><p class="meta">Password must be at least 10 characters and include letters and numbers. Give it to the user through a separate secure channel.</p></section>
         <div class="admin-metrics"><div class="panel"><b>${d.total}</b><span>Listed users</span></div><div class="panel"><b>${d.active_count}</b><span>Active accounts</span></div><div class="panel"><b>${d.staff_count}</b><span>Staff accounts</span></div><div class="panel"><b>${d.guest_count}</b><span>Guest accounts</span></div></div>
         <form id="admin-user-filter" class="toolbar admin-filter"><label class="field"><span>Search</span><input name="q" value="${esc(f.q)}" placeholder="Name, email or phone"></label><label class="field"><span>Role</span><select name="role"><option value="">All roles</option>${['Guest','FrontDesk','Manager','Admin'].map(r => `<option value="${r}"${f.role === r ? ' selected' : ''}>${esc(roleLabel(r))}</option>`).join('')}</select></label><label class="field"><span>Status</span><select name="status"><option value="">All statuses</option><option value="active"${f.status === 'active' ? ' selected' : ''}>Active</option><option value="inactive"${f.status === 'inactive' ? ' selected' : ''}>Inactive</option></select></label><button class="btn" type="submit">Apply</button><button class="btn secondary" type="button" id="admin-user-clear">Clear</button></form>
         <div class="table-wrap"><table class="admin-table"><thead><tr><th>User</th><th>Type</th><th>Role</th><th>Status</th><th>Created</th><th>Last login (UTC)</th><th>Actions</th></tr></thead><tbody>${d.users.map(u => {
           const staff = u.user_type === 'staff';
           const isSelf = staff && String(u.email || '').toLowerCase() === String(state.user.email || '').toLowerCase();
           const role = staff ? `<select class="admin-role-select" data-admin-role="${u.user_id}" data-previous="${esc(u.role)}" aria-label="Change role for ${esc(u.name)}" ${isSelf ? 'disabled title="You cannot change your own role"' : ''}>${['FrontDesk','Manager','Admin'].map(r => `<option value="${r}"${u.role === r ? ' selected' : ''}>${esc(roleLabel(r))}</option>`).join('')}</select>` : '<span class="chip">Guest</span>';
-          return `<tr><td><b>${esc(u.name)}</b><small class="admin-subline">${esc(u.email)}${u.phone ? ' · ' + esc(u.phone) : ''}${isSelf ? ' · You' : ''}</small></td><td>${staff ? 'Staff' : 'Guest'}</td><td>${role}</td><td><span class="chip ${u.is_active ? 'Confirmed' : 'Cancelled'}">${u.is_active ? 'Active' : 'Inactive'}</span></td><td>${esc(u.created_at || '—')}</td><td>${esc(u.last_login_at || '—')}</td><td><div class="admin-row-actions"><button class="btn small secondary" type="button" data-admin-status="${u.user_type}:${u.user_id}" data-next="${u.is_active ? '0' : '1'}" ${isSelf ? 'disabled title="You cannot deactivate your own account"' : ''}>${u.is_active ? 'Deactivate' : 'Activate'}</button><button class="btn small secondary" type="button" data-admin-reset="${u.user_type}:${u.user_id}" ${isSelf ? 'disabled title="Use Account → Change password for your own password"' : ''}>Reset password</button></div></td></tr>`;
+          return `<tr><td><b>${esc(u.name)}</b><small class="admin-subline">${esc(u.email)}${u.phone ? ' · ' + esc(u.phone) : ''}${isSelf ? ' · You' : ''}</small></td><td>${staff ? 'Staff' : 'Guest'}</td><td>${role}</td><td><span class="chip ${u.is_active ? 'Confirmed' : 'Cancelled'}">${u.is_active ? 'Active' : 'Inactive'}</span></td><td>${esc(u.created_at || '—')}</td><td>${esc(u.last_login_at || '—')}</td><td><div class="admin-row-actions"><button class="btn small secondary" type="button" data-admin-edit="${u.user_type}:${u.user_id}" data-name="${esc(u.name)}" data-email="${esc(u.email)}" data-phone="${esc(u.phone || '')}">Edit</button>${u.is_active ? `<button class="btn small secondary" type="button" data-admin-delete="${u.user_type}:${u.user_id}" ${isSelf ? 'disabled title="You cannot delete your own account"' : ''}>Delete</button>` : `<button class="btn small secondary" type="button" data-admin-status="${u.user_type}:${u.user_id}" data-next="1">Activate</button>`}<button class="btn small secondary" type="button" data-admin-reset="${u.user_type}:${u.user_id}" ${isSelf ? 'disabled title="Use Account → Change password for your own password"' : ''}>Reset password</button></div></td></tr>`;
         }).join('') || '<tr><td colspan="7">No users found.</td></tr>'}</tbody></table></div>
         <div class="actions admin-pagination"><button class="btn secondary" type="button" id="admin-users-prev" ${d.page <= 1 ? 'disabled' : ''}>Previous</button><span>Page ${d.page} · ${d.total} accounts</span><button class="btn secondary" type="button" id="admin-users-next" ${d.page * d.limit >= d.total ? 'disabled' : ''}>Next</button></div><p class="meta">Passwords and session tokens are never displayed.</p>`;
       $('#admin-user-filter').addEventListener('submit', e => { e.preventDefault(); const fd = new FormData(e.target); state.adminUsers = { ...state.adminUsers, q: fd.get('q').trim(), role: fd.get('role'), status: fd.get('status'), page: 1 }; panelAdminUsers(); });
       $('#admin-user-clear').addEventListener('click', () => { state.adminUsers = { q: '', role: '', status: '', page: 1, limit: 100 }; panelAdminUsers(); });
       $('#admin-users-prev').addEventListener('click', () => { state.adminUsers.page = Math.max(1, state.adminUsers.page - 1); panelAdminUsers(); });
       $('#admin-users-next').addEventListener('click', () => { state.adminUsers.page += 1; panelAdminUsers(); });
+      const createType = $('#admin-create-type');
+      const roleWrap = $('#admin-create-role-wrap');
+      createType.addEventListener('change', () => { roleWrap.hidden = createType.value !== 'staff'; });
+      $('#admin-create-user').addEventListener('submit', async e => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const payload = Object.fromEntries(fd.entries());
+        try {
+          await staffCall(() => api('/api/admin/users', { method: 'POST', body: payload }));
+          toast('Account created.');
+          state.adminUsers.page = 1;
+          panelAdminUsers();
+        } catch (err) { toast(err.message, 'error'); }
+      });
+      p.querySelectorAll('[data-admin-edit]').forEach(button => button.addEventListener('click', () => {
+        const [kind, id] = button.dataset.adminEdit.split(':');
+        const body = openDialog('Edit account', `<form id="admin-edit-user" class="stack">
+          <label class="field"><span>Full name</span><input name="name" required minlength="2" maxlength="100" value="${esc(button.dataset.name)}"></label>
+          <label class="field"><span>Email</span><input name="email" type="email" required maxlength="100" value="${esc(button.dataset.email)}"></label>
+          <label class="field"><span>Phone</span><input name="phone" maxlength="20" value="${esc(button.dataset.phone)}"></label>
+          <div class="actions"><button class="btn" type="submit">Save changes</button><button class="btn secondary" type="button" data-close>Cancel</button></div></form>`);
+        $('#admin-edit-user', body).addEventListener('submit', async e => {
+          e.preventDefault();
+          const payload = Object.fromEntries(new FormData(e.target).entries());
+          try { await staffCall(() => api(`/api/admin/users/${kind}/${id}/profile`, { method: 'POST', body: payload })); dlg.close(); toast('Account updated.'); panelAdminUsers(); }
+          catch (err) { toast(err.message, 'error'); }
+        });
+      }));
+      p.querySelectorAll('[data-admin-delete]').forEach(button => button.addEventListener('click', async () => {
+        const [kind, id] = button.dataset.adminDelete.split(':');
+        if (!confirm('Delete this account? It will be deactivated; historical bookings, payments and audit records will remain.')) return;
+        try { await staffCall(() => api(`/api/admin/users/${kind}/${id}`, { method: 'DELETE' })); toast('Account deactivated; history retained.'); panelAdminUsers(); }
+        catch (err) { toast(err.message, 'error'); }
+      }));
       p.querySelectorAll('[data-admin-role]').forEach(select => select.addEventListener('change', async () => {
         if (!confirm('Change this staff member role?')) { select.value = select.dataset.previous || 'Manager'; return; }
         try { await staffCall(() => api(`/api/admin/users/staff/${select.dataset.adminRole}/role`, { method: 'POST', body: { role: select.value } })); toast('Role updated.'); panelAdminUsers(); }
