@@ -714,8 +714,19 @@
       p.querySelectorAll('[data-admin-delete]').forEach(button => button.addEventListener('click', async () => {
         const [kind, id] = button.dataset.adminDelete.split(':');
         if (!confirm('Delete this account? It will be deactivated; historical bookings, payments and audit records will remain.')) return;
-        try { await staffCall(() => api(`/api/admin/users/${kind}/${id}`, { method: 'DELETE' })); toast('Account deactivated; history retained.'); panelAdminUsers(); }
-        catch (err) { toast(err.message, 'error'); }
+        try {
+          // The WSGI dispatcher requires JSON Content-Type for every mutating
+          // request, including DELETE. Send an empty JSON object so the shared
+          // api() helper sets Content-Type and the backend accepts the request.
+          await staffCall(() => api(`/api/admin/users/${kind}/${id}`, { method: 'DELETE', body: {} }));
+          // Deletion is intentionally a safe deactivation: preserve reservations,
+          // payment history and audit records, but remove the account from the
+          // active-user list immediately after the successful response.
+          state.adminUsers.status = 'active';
+          state.adminUsers.page = 1;
+          toast('Account removed from active users; history retained.');
+          await panelAdminUsers();
+        } catch (err) { toast(err.message, 'error'); }
       }));
       p.querySelectorAll('[data-admin-role]').forEach(select => select.addEventListener('change', async () => {
         if (!confirm('Change this staff member role?')) { select.value = select.dataset.previous || 'Manager'; return; }
